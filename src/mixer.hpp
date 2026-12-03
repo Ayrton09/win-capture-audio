@@ -44,8 +44,16 @@ private:
 
 	WAVEFORMATEX format;
 
+	// Packets are 10ms each and the worker drains the queue every tick, so
+	// this is never reached while it runs; it only bounds the memory held if
+	// the worker stops draining (no tick timer, or stalled).
+	static const std::size_t max_queued_packets = 2000;
+
 	wil::critical_section input_section;
 	std::queue<std::tuple<UINT64, std::vector<float>>> input_queue;
+
+	// When the last "timestamp ahead of the clock" warning was logged.
+	UINT64 last_future_warning = 0;
 
 	UINT64 mix_timestamp = 0;
 	// Fixed origin of the current mix timeline (see AdoptTimeline).
@@ -61,7 +69,7 @@ private:
 	std::tuple<std::size_t, std::size_t> CalculateCutoff(UINT64 timestamp);
 
 	void AdoptTimeline(UINT64 timestamp);
-	void ProcessInput(UINT64 input_timestamp, std::vector<float> &input_buffer);
+	void ProcessInput(UINT64 now, UINT64 input_timestamp, std::vector<float> &input_buffer);
 	void ProcessInput();
 
 	void Tick();

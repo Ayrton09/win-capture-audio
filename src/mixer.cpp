@@ -50,8 +50,21 @@ void Mixer::AdoptTimeline(UINT64 timestamp)
 	timeline_frames = 0;
 }
 
-void Mixer::ProcessInput(UINT64 input_timestamp, std::vector<float> &input_buffer)
+void Mixer::ProcessInput(UINT64 now, UINT64 input_timestamp, std::vector<float> &input_buffer)
 {
+	// A packet stamped ahead of the clock is a broken timestamp: capture
+	// timestamps say when the audio was recorded, which is always in the past.
+	// Adopting one as the timeline would make every correct packet after it
+	// "late" and mute the source until the clock caught up with it.
+	if (input_timestamp > now + 1000 * ms_in_ts) {
+		if (now - last_future_warning >= 5000 * ms_in_ts) {
+			warn("mix input packet stamped ahead of the clock - dropped");
+			last_future_warning = now;
+		}
+
+		return;
+	}
+
 	// An empty mix normally starts a fresh timeline at the packet - except
 	// for a packet older than what Tick has already handed to OBS (it drained
 	// the mix just before this one arrived): adopting that would rewind OBS's
@@ -99,12 +112,21 @@ void Mixer::ProcessInput(UINT64 input_timestamp, std::vector<float> &input_buffe
 
 void Mixer::ProcessInput()
 {
-	auto lock = input_section.lock();
+	// Take the queued packets and mix them outside the lock: the capture
+	// threads need it for every packet they submit, and should not wait
+	// while the mix is summed and resized.
+	std::queue<std::tuple<UINT64, std::vector<float>>> pending;
 
-	while (input_queue.size() > 0) {
-		auto &[input_timestamp, input_buffer] = input_queue.front();
-		ProcessInput(input_timestamp, input_buffer);
-		input_queue.pop();
+	auto lock = input_section.lock();
+	pending.swap(input_queue);
+	lock.reset();
+
+	const UINT64 now = GetCurrentTimestamp();
+
+	while (pending.size() > 0) {
+		auto &[input_timestamp, input_buffer] = pending.front();
+		ProcessInput(now, input_timestamp, input_buffer);
+		pending.pop();
 	}
 }
 
@@ -220,6 +242,9 @@ void Mixer::Run()
 void Mixer::SubmitPacket(UINT64 timestamp, float *data, UINT32 num_frames)
 {
 	auto lock = input_section.lock();
+
+	if (input_queue.size() >= max_queued_packets)
+		input_queue.pop();
 
 	auto &[_, buffer] = input_queue.emplace(timestamp, 0);
 	buffer.assign(data, data + num_frames * format.nChannels);
