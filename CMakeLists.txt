@@ -4,7 +4,7 @@ project(win-capture-audio VERSION 2.3.8 LANGUAGES CXX)
 
 # Maintainer of this fork: shown as the publisher in Add/Remove Programs, in the
 # DLL's version resource and in the OBS plugin manager. The original author is
-# credited separately (and in every source file's copyright header, per GPL-2.0).
+# credited separately, in the same places.
 set(PLUGIN_AUTHOR "Ayrton09")
 set(PLUGIN_ORIGINAL_AUTHOR "bozbez")
 set(PLUGIN_URL "https://github.com/Ayrton09/win-capture-audio")
@@ -162,8 +162,20 @@ target_compile_definitions(win-capture-audio PRIVATE
 
 if(MSVC)
     target_compile_options(win-capture-audio PRIVATE /utf-8 /W3 /permissive-)
-    # The version resource is UTF-8; tell rc.exe so the copyright string survives.
-    target_link_options(win-capture-audio PRIVATE /IGNORE:4098)
+
+    # RelWithDebInfo is what gets released, and CMake's defaults for it are a
+    # debugging compromise: incremental linking (jump thunks and padding in
+    # the DLL), /DEBUG switching off the removal of unreferenced and duplicate
+    # code, and inlining limited to functions marked inline. Ask for a normal
+    # optimised image; the PDB is produced all the same.
+    target_compile_options(win-capture-audio PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:/Ob2>
+        $<$<NOT:$<CONFIG:Debug>>:/Gy>)
+    target_link_options(win-capture-audio PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:/INCREMENTAL:NO>
+        $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
+        $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>)
+
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/generated/version.rc"
         PROPERTIES COMPILE_OPTIONS "/nologo")
 endif()
@@ -178,7 +190,7 @@ set_target_properties(win-capture-audio PROPERTIES PREFIX "")
 #   %ProgramData%/obs-studio/plugins/<name>/data/...
 # (frontend/widgets/OBSBasic.cpp -> AddExtraModulePaths -> GetProgramDataPath).
 #
-# OBS 33 replaced that with a plugin manager whose layout drops bin/64bit:
+# OBS 33's plugin loader uses a layout that drops bin/64bit:
 #   <plugins>/<name>/<name>.dll  +  <plugins>/<name>/data/...
 # where <plugins> is %ProgramData%/obs-studio/plugins, or <obs>/plugins for a
 # portable OBS. It still reads the bin/64bit layout, but only from %ProgramData%

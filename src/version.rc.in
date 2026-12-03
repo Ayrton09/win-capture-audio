@@ -1,3 +1,7 @@
+// The strings below come from CMake as UTF-8; without this rc.exe reads the
+// file in the system's ANSI code page.
+#pragma code_page(65001)
+
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
