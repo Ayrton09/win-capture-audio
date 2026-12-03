@@ -151,6 +151,32 @@ static bool AnyAncestor(const std::unordered_map<DWORD, DWORD> &parents, DWORD p
 	return false;
 }
 
+enum class ProcessState { Gone, Unknown, Alive };
+
+// Whether pid still names a running process, and when that process was created
+// (0 unless Alive). Unknown: it exists but cannot be queried.
+static ProcessState QueryProcess(DWORD pid, ULONGLONG &created)
+{
+	created = 0;
+
+	wil::unique_process_handle process{
+		OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)};
+	if (!process)
+		return GetLastError() == ERROR_ACCESS_DENIED ? ProcessState::Unknown
+							     : ProcessState::Gone;
+
+	DWORD exit_code = 0;
+	if (GetExitCodeProcess(process.get(), &exit_code) && exit_code != STILL_ACTIVE)
+		return ProcessState::Gone;
+
+	FILETIME creation, exit, kernel, user;
+	if (!GetProcessTimes(process.get(), &creation, &exit, &kernel, &user))
+		return ProcessState::Unknown;
+
+	created = (static_cast<ULONGLONG>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+	return ProcessState::Alive;
+}
+
 std::set<DWORD>
 AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 				     const std::set<DWORD> &exclude_pids)
@@ -239,20 +265,32 @@ void AudioCapture::WorkerUpdate()
 	config_lock.reset();
 
 	if (config.mode == MODE_HOTKEY) {
-		if (config.hotkey_window == NULL) {
+		if (config.hotkey_pid == 0) {
 			StopCapture();
 			return;
 		}
 
-		DWORD pid = 0;
-		GetWindowThreadProcessId(config.hotkey_window, &pid);
-		if (pid == 0) {
-			// The window was destroyed since the hotkey was pressed.
+		ULONGLONG created = 0;
+		auto state = QueryProcess(config.hotkey_pid, created);
+		if (state == ProcessState::Gone ||
+		    (state == ProcessState::Alive && config.hotkey_process_created != 0 &&
+		     created != config.hotkey_process_created)) {
+			// The process has exited (or its id already belongs to another
+			// one). Forget the target, so a later process that gets the
+			// same id is never taken for it.
+			auto lock = config_section.lock();
+			if (this->config.hotkey_pid == config.hotkey_pid &&
+			    this->config.hotkey_process_created == config.hotkey_process_created) {
+				this->config.hotkey_pid = 0;
+				this->config.hotkey_process_created = 0;
+			}
+			lock.reset();
+
 			StopCapture();
 			return;
 		}
 
-		StartCapture({pid}, false);
+		StartCapture({config.hotkey_pid}, false);
 		return;
 	}
 
@@ -267,12 +305,15 @@ void AudioCapture::WorkerUpdate()
 	std::set<DWORD> capture_pids;
 	std::set<DWORD> exclude_pids;
 
+	const DWORD self = GetCurrentProcessId();
+
 	for (auto &[key, executable] : sessions) {
-		// In exclude mode, never treat OBS's own sessions (audio monitoring)
-		// as capturable: the enumeration fallback would otherwise feed OBS's
-		// output back into the capture. The native single-tree path already
-		// gets this right when it excludes our own process.
-		if (config.exclude && key.pid == GetCurrentProcessId())
+		// Never treat OBS's own sessions (audio monitoring) as capturable,
+		// in either mode: a wildcard that matches obs64.exe, or exclude
+		// mode's enumeration fallback, would feed OBS's output back into
+		// the capture. The native single-tree exclude path already gets
+		// this right when it excludes our own process.
+		if (key.pid == self)
 			continue;
 
 		if ((!MatchesAnyExecutable(config.executables, executable)) ^ config.exclude) {
@@ -309,19 +350,25 @@ void AudioCapture::WorkerUpdate()
 			// by excluding our own process tree instead - it always exists,
 			// can never match a target, and keeps OBS's own audio
 			// monitoring out of the capture.
-			StartCapture({GetCurrentProcessId()}, true);
+			StartCapture({self}, true);
 			return;
 		}
 	}
 
-	if (capture_pids.size() == 0) {
+	// A capture covers the target's whole process tree, so a target OBS
+	// descends from (a launcher, a terminal) would bring OBS's monitoring
+	// output in with it. Listing our own process as excluded drops every
+	// such ancestor, the same way the hotkey refuses them.
+	auto keep_out = config.exclude ? exclude_pids : std::set<DWORD>();
+	keep_out.insert(self);
+
+	auto roots = AudioCapture::DeDuplicateCaptureList(capture_pids, keep_out);
+	if (roots.size() == 0) {
 		StopCapture();
 		return;
 	}
 
-	StartCapture(AudioCapture::DeDuplicateCaptureList(
-			     capture_pids, config.exclude ? exclude_pids : std::set<DWORD>()),
-		     false);
+	StartCapture(roots, false);
 }
 
 bool AudioCapture::Tick(const MSG &msg)
@@ -337,9 +384,19 @@ bool AudioCapture::Tick(const MSG &msg)
 
 	case CaptureEvents::Update:
 	case CaptureEvents::SessionAdded:
-	case CaptureEvents::SessionExpired:
+	case CaptureEvents::SessionExpired: {
+		// One update reads the current state, so it answers every request
+		// already queued: an application starting up posts a burst of
+		// session events, and each one used to cost a full process
+		// snapshot. Shutdown sits outside this range and stays queued.
+		MSG pending;
+		while (PeekMessage(&pending, reinterpret_cast<HWND>(-1), CaptureEvents::Update,
+				   CaptureEvents::SessionExpired, PM_REMOVE))
+			;
+
 		WorkerUpdate();
 		break;
+	}
 
 	default:
 		warn("unexpected event id, ignoring");
@@ -397,13 +454,15 @@ void AudioCapture::Update(obs_data_t *settings)
 		mixer->SetLowLatency(obs_data_get_int(settings, SETTING_LATENCY) == 1);
 
 	auto lock = config_section.lock();
-	// The captured window is runtime state set by the hotkey, not a setting:
+	// The captured process is runtime state set by the hotkey, not a setting:
 	// carry it across settings updates, or merely opening the properties
 	// dialog silently stops an active hotkey capture. Only while the source
 	// stays in hotkey mode, though: leaving it ends that capture, and coming
 	// back must wait for a fresh Start press.
-	if (config.mode == MODE_HOTKEY && new_config.mode == MODE_HOTKEY)
-		new_config.hotkey_window = config.hotkey_window;
+	if (config.mode == MODE_HOTKEY && new_config.mode == MODE_HOTKEY) {
+		new_config.hotkey_pid = config.hotkey_pid;
+		new_config.hotkey_process_created = config.hotkey_process_created;
+	}
 	config = std::move(new_config);
 	lock.reset();
 
@@ -460,18 +519,33 @@ void AudioCapture::HotkeyStart()
 	// OBS descends from - the desktop and taskbar (explorer.exe), a launcher
 	// or terminal - since their tree contains OBS.
 	DWORD window_pid = 0;
-	GetWindowThreadProcessId(window, &window_pid);
+	if (window)
+		GetWindowThreadProcessId(window, &window_pid);
 	const DWORD self = GetCurrentProcessId();
 	const bool contains_obs =
 		window_pid == self ||
-		AnyAncestor(GetProcessParents(), self,
-			    [&](DWORD ancestor) { return ancestor == window_pid; });
+		(window_pid != 0 &&
+		 AnyAncestor(GetProcessParents(), self,
+			     [&](DWORD ancestor) { return ancestor == window_pid; }));
 
-	// Check the mode under the same lock that stores the window, so a
+	ULONGLONG created = 0;
+	if (window_pid != 0 && !contains_obs)
+		QueryProcess(window_pid, created);
+
+	// Check the mode under the same lock that stores the target, so a
 	// concurrent switch away from hotkey mode cannot be undone by us.
 	auto lock = config_section.lock();
 	if (config.mode != MODE_HOTKEY)
 		return;
+
+	if (window_pid == 0) {
+		// No foreground window at this instant (focus is changing hands), or
+		// a UWP frame whose application is suspended. Nothing to switch to:
+		// leave a running capture alone instead of stopping it.
+		lock.reset();
+		info("ignoring hotkey: no foreground application to capture");
+		return;
+	}
 
 	if (contains_obs) {
 		lock.reset();
@@ -479,7 +553,8 @@ void AudioCapture::HotkeyStart()
 		return;
 	}
 
-	config.hotkey_window = window;
+	config.hotkey_pid = window_pid;
+	config.hotkey_process_created = created;
 	lock.reset();
 
 	PostThreadMessageA(worker_tid, CaptureEvents::Update, NULL, NULL);
@@ -491,7 +566,8 @@ void AudioCapture::HotkeyStop()
 	if (config.mode != MODE_HOTKEY)
 		return;
 
-	config.hotkey_window = NULL;
+	config.hotkey_pid = 0;
+	config.hotkey_process_created = 0;
 	lock.reset();
 
 	PostThreadMessageA(worker_tid, CaptureEvents::Update, NULL, NULL);
@@ -529,11 +605,24 @@ AudioCapture::AudioCapture(obs_data_t *settings, obs_source_t *source) : source{
 	worker_tid = GetThreadId(worker_thread.native_handle());
 	worker_ready.wait();
 
-	if (auto *monitor = SessionMonitor::Instance())
-		monitor->RegisterEvent(worker_tid, CaptureEvents::SessionAdded,
-				       CaptureEvents::SessionExpired);
+	// From here on the worker is running. If anything below throws, it has to
+	// be stopped before the exception leaves: destroying a std::thread that is
+	// still joinable terminates the whole process, where OBS expects a failed
+	// create to just return nothing.
+	try {
+		if (auto *monitor = SessionMonitor::Instance())
+			monitor->RegisterEvent(worker_tid, CaptureEvents::SessionAdded,
+					       CaptureEvents::SessionExpired);
 
-	Update(settings);
+		Update(settings);
+	} catch (...) {
+		if (auto *monitor = SessionMonitor::Instance())
+			monitor->UnRegisterEvent(worker_tid);
+
+		PostThreadMessageA(worker_tid, CaptureEvents::Shutdown, NULL, NULL);
+		worker_thread.join();
+		throw;
+	}
 
 	hotkey_pair = obs_hotkey_pair_register_source(source, HOTKEY_START, TEXT_HOTKEY_START,
 						      HOTKEY_STOP, TEXT_HOTKEY_STOP, hotkey_start,
@@ -615,8 +704,11 @@ AudioCapture::MakeSessionOptionStrings(std::set<DWORD> pids, const std::string &
 	if (!added)
 		return {std::format("[{}] {}", pids_string, executable), executable};
 
-	static int id = 0;
-	return {std::format("[{}] {} (added)", pids_string, executable), std::format("{}", id++)};
+	// Atomic: properties can be built off the UI thread too (obs-websocket
+	// serves its requests from a thread pool).
+	static std::atomic<int> id{0};
+	return {std::format("[{}] {} (added)", pids_string, executable),
+		std::format("{}", id.fetch_add(1))};
 }
 
 static bool executable_list_callback(void *data, obs_properties_t *ps, obs_property_t *p,
@@ -745,6 +837,10 @@ std::vector<std::string> AudioCapture::GetAddableExecutables(obs_data_t *setting
 
 	std::set<std::string> unique;
 	for (auto &[key, executable] : sessions) {
+		// OBS's own sessions are never offered (see FillActiveSessionList).
+		if (key.pid == GetCurrentProcessId())
+			continue;
+
 		if (!MatchesAnyExecutable(patterns, executable))
 			unique.insert(executable);
 	}
@@ -766,9 +862,13 @@ void AudioCapture::FillActiveSessionList(obs_property_t *session_list, obs_prope
 				: std::unordered_map<SessionKey, std::string>{};
 	auto executables = GetExecutables(settings);
 
+	// OBS's own sessions (audio monitoring) are left out: the capture never
+	// targets OBS itself, so offering it would add an entry that does nothing.
 	std::unordered_map<std::string, std::set<DWORD>> session_options;
-	for (auto &[key, executable] : sessions)
-		session_options[executable].insert(key.pid);
+	for (auto &[key, executable] : sessions) {
+		if (key.pid != GetCurrentProcessId())
+			session_options[executable].insert(key.pid);
+	}
 
 	std::vector<std::tuple<std::string, std::set<DWORD>>> enabled_session_options;
 	std::vector<std::tuple<std::string, std::set<DWORD>>> disabled_session_options;
@@ -825,10 +925,26 @@ void AudioCapture::UpdateStatus(obs_properties_t *ps)
 		return;
 	}
 
+	// Exclude mode with none of the listed applications running: the capture
+	// leaves out OBS's own process tree as a stand-in (see WorkerUpdate).
+	// Naming obs64.exe here would read as if the list had been replaced; show
+	// what the user asked to leave out.
+	const bool exclude_placeholder = exclude && captured.size() == 1 &&
+					 *captured.begin() == GetCurrentProcessId();
+
 	std::set<std::string> names;
-	for (auto &[key, executable] : sessions) {
-		if (captured.contains(key.pid))
-			names.insert(executable);
+	if (exclude_placeholder) {
+		auto *settings = obs_source_get_settings(GetSource());
+		names = GetExecutables(settings);
+		obs_data_release(settings);
+
+		if (names.empty())
+			names.insert("-");
+	} else {
+		for (auto &[key, executable] : sessions) {
+			if (captured.contains(key.pid))
+				names.insert(executable);
+		}
 	}
 
 	if (names.empty()) {
@@ -1006,7 +1122,7 @@ static obs_properties_t *audio_capture_properties(void *data)
 
 	// Add session button
 	//
-	// obs_properties_add_button is deprecated as of OBS 32: it leaves the callback's
+	// obs_properties_add_button is deprecated as of OBS 33: it leaves the callback's
 	// void* to libobs, which passes the source's data pointer. add_button2 makes that
 	// explicit instead of relying on the implicit behaviour.
 	auto *active_session_add =

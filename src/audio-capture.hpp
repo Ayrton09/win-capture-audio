@@ -75,7 +75,14 @@ struct AudioCaptureConfig {
 	enum mode mode = MODE_SESSION;
 
 	std::set<std::string> executables;
-	HWND hotkey_window = NULL;
+
+	// Hotkey mode's target, 0 when none. The process rather than the window
+	// the hotkey was pressed on: the capture covers the process tree, and
+	// should not end because that one window was closed. The creation time
+	// (0 when it could not be read) tells the process from a later one that
+	// was handed the same id.
+	DWORD hotkey_pid = 0;
+	ULONGLONG hotkey_process_created = 0;
 
 	bool exclude = false;
 };

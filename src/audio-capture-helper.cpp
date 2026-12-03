@@ -174,11 +174,15 @@ void AudioCaptureHelper::ForwardPacket()
 			ForwardToMixers(qpc_position, new_data, num_frames);
 		}
 
-		if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+		if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !warned_discontinuity) {
 			warn("data discontinuity flag set");
+			warned_discontinuity = true;
+		}
 
-		if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
+		if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && !warned_timestamp_error) {
 			warn("timestamp error flag set");
+			warned_timestamp_error = true;
+		}
 
 		THROW_IF_FAILED(capture_client->ReleaseBuffer(num_frames));
 		THROW_IF_FAILED(capture_client->GetNextPacketSize(&num_frames));
@@ -191,6 +195,8 @@ void AudioCaptureHelper::Capture(ULONGLONG &stream_started)
 	THROW_IF_FAILED(client->Start());
 	stream_started = GetTickCount64();
 	last_error = S_OK;
+	warned_discontinuity = false;
+	warned_timestamp_error = false;
 
 	bool shutdown = false;
 	while (!shutdown) {

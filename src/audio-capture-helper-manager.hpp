@@ -95,8 +95,7 @@ public:
 				it->second.RegisterMixer(mixer);
 			}
 		} catch (const wil::ResultException &e) {
-			error("failed to create helper... update Windows?");
-			error("%s", e.what());
+			error("failed to create helper for pid %lu: %s", pid, e.what());
 		} catch (const std::exception &e) {
 			// Anything escaping here would unwind through the source's
 			// worker thread and std::terminate all of OBS.

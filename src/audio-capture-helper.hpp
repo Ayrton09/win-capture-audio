@@ -74,6 +74,11 @@ private:
 	WAVEFORMATEX format;
 	std::vector<float> silence_buffer;
 
+	// Buffer flags already reported for the running stream. A device that
+	// sets one tends to set it on every packet, a hundred times a second.
+	bool warned_discontinuity = false;
+	bool warned_timestamp_error = false;
+
 	// S_OK while the stream is running (or has not failed yet); otherwise the
 	// HRESULT of the most recent failed attempt. Read by the properties dialog
 	// so a capture that keeps failing is visible outside the log.
