@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.3.9 — 2026-12-03
 
 ### Fixed
 
