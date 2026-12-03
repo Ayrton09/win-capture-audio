@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Application mode could capture OBS itself.** A wildcard that matched
+  `obs64.exe`, or a listed program that OBS had been started from (a launcher,
+  for instance), captured OBS's process tree and with it everything OBS was
+  monitoring - doubled audio, or feedback if the source itself was monitored.
+  OBS and the processes it descends from are now left out in every mode, as
+  the hotkey already did, and OBS is no longer offered in the *Session*
+  dropdown.
+- **Hotkey mode stopped capturing when the window was closed.** The capture
+  was tied to the window the hotkey was pressed on, so closing it (or the
+  application recreating it) ended the capture at the next unrelated audio
+  event, although the application was still running. It now follows the
+  process and ends when you press the other hotkey or the application exits.
+  Pressing the capture hotkey at an instant with no foreground window no
+  longer stops a running capture either.
+- A packet with a timestamp ahead of the clock could mute the source until
+  the clock caught up with it, logging a "late packet" warning for every
+  packet in the meantime. Such packets are now dropped.
+- Exclude mode with none of the listed applications running showed
+  "Capturing everything except: obs64.exe" in the status line. It shows the
+  listed applications.
+- The "data discontinuity" and "timestamp error" warnings are logged once per
+  stream instead of once per packet.
+- A failure while a source was being created could terminate OBS instead of
+  just failing to create the source.
+- The mixer's input queue is bounded, so it cannot grow without limit if its
+  worker stops draining it.
+- A burst of audio-session events (an application starting up) is handled
+  with one update instead of one per event, and capture threads no longer
+  wait while the mixer sums its input.
+- Installer: on upgrade it removes exactly the uninstaller files that 2.3.0 -
+  2.3.3 left next to the plugin, instead of anything matching `unins*`.
+- Translations: the executable list was labelled "to capture" in Spanish,
+  which is wrong in exclude mode; grammar and punctuation fixes in French,
+  Russian, Ukrainian, Turkish and Chinese. The installer's Spanish message
+  uses the same form of address as the rest of the installer.
+
+### Docs
+
+- README: the plugin's hotkeys are listed under the source's name, and the
+  *Show*/*Hide* entries belong to the scene; the zip's paths for a portable
+  OBS 29.1-32 include the top-level folder; control names match the dialog.
+
+### Build
+
+- The released DLL is linked without incremental linking and with unused and
+  duplicate code removed; it is about a third of its previous size.
+- The linker warning about mixed C runtime libraries is no longer suppressed,
+  and the version resource declares its code page.
+- CI: the runner image is named instead of following `windows-latest`; the
+  check that refuses to touch a published release now also stops when the
+  check itself fails; Dependabot waits a week before proposing a new action
+  release.
+
 ## 2.3.8 — 2026-11-20
 
 ### Fixed
