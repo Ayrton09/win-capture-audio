@@ -7,6 +7,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Leave a new release out for a week before proposing it: a tag that was
+    # published by mistake or tampered with is usually pulled within days.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]

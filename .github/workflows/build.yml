@@ -9,7 +9,6 @@ on:
     paths-ignore:
       - '**.md'
       - 'LICENSE'
-      - 'media/**'
       - '.github/ISSUE_TEMPLATE/**'
   pull_request:
   workflow_dispatch:
@@ -33,7 +32,10 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # A named image rather than windows-latest: that label moves to the next
+    # image (and compiler) on its own, in the middle of whatever is being
+    # released. Move it on purpose, with a test build.
+    runs-on: windows-2025-vs2026
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,7 +90,7 @@ jobs:
           Copy-Item build/release/* stage/win-capture-audio -Recurse
           Compress-Archive stage/win-capture-audio "dist/win-capture-audio-$version.zip"
 
-          # setup installer (Inno Setup is preinstalled on windows-latest)
+          # setup installer (Inno Setup is preinstalled on the runner image)
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Odist build\installer.generated.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
@@ -108,7 +110,7 @@ jobs:
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: windows-latest
+    runs-on: windows-2025-vs2026
     permissions:
       contents: write
     steps:
@@ -121,9 +123,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          $draft = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft 2>$null
-          if ($LASTEXITCODE -eq 0 -and $draft -eq 'false') {
-            throw "Release $env:TAG is already published; refusing to overwrite it"
+          $out = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0) {
+            if ($out.Trim() -ne 'true') {
+              throw "Release $env:TAG is already published; refusing to overwrite it"
+            }
+          } elseif ($out -notmatch 'release not found') {
+            # Only "there is no release yet" may go on. Any other failure
+            # (API error, rate limit) says nothing about whether one is
+            # published, so it must not be read as "none".
+            throw "Could not check for an existing release ${env:TAG}: $out"
           }
           $global:LASTEXITCODE = 0
 

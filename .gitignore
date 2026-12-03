@@ -4,6 +4,12 @@
 /release/
 /installer/Output/
 
+# what the CI packaging steps leave behind when run locally
+/dist/
+/stage/
+/obs-dist/
+/obs.zip
+
 # generated libobs SDK (rebuilt automatically by cmake/bootstrap-obs-sdk.ps1)
 /deps/libobs-sdk/
 
@@ -33,6 +39,11 @@ id_ed25519*
 .env
 .env.*
 !.env.example
+*credentials*.json
+*.token
+*token*.txt
+*.secret
+secrets.*
 
 # runtime output: logs, local databases, backups
 *.log
