@@ -37,7 +37,7 @@ Internally both use [ActivateAudioInterfaceAsync](https://learn.microsoft.com/en
 
 ## Requirements
 
-- OBS Studio **28 or later** (tested against 33.0)
+- OBS Studio **28–33** (tested against 33.0)
 - Windows **10 2004** or later / Windows 11
 
 ## Installation
@@ -50,7 +50,7 @@ Grab the latest [release](../../releases/latest):
 A **portable** OBS 29.1 or newer never reads `%ProgramData%`, so neither of the above reaches it:
 
 - **Portable OBS 33 or newer:** extract the zip into the `plugins\` folder next to OBS's `bin\` folder (create it if it does not exist).
-- **Portable OBS 29.1–32:** these only load plugins from inside the OBS folder. From the zip, copy `bin\64bit\win-capture-audio.dll` into OBS's `obs-plugins\64bit\`, and the contents of `data\` into `data\obs-plugins\win-capture-audio\`.
+- **Portable OBS 29.1–32:** these only load plugins from inside the OBS folder. From the `win-capture-audio` folder inside the zip, copy `bin\64bit\win-capture-audio.dll` into OBS's `obs-plugins\64bit\`, and the contents of `data\` into `data\obs-plugins\win-capture-audio\`.
 - **Portable OBS 28.0–29.0** reads both places: use the in-folder layout above, and make sure there is no second copy in `%ProgramData%`.
 
 The resulting layout:
@@ -70,7 +70,7 @@ Restart OBS and add the **"Application Audio Output Capture"** source.
 
 ## Usage
 
-**Capture specific applications** — leave the mode on *"Capture audio sessions from a selection of executables"* and add entries to the executable list, either by typing them (wildcards allowed) or by picking a running application from the *active sessions* dropdown and clicking *Add*.
+**Capture specific applications** — leave the mode on *"Capture audio sessions from a selection of executables"* and add entries to the executable list, either by typing them (wildcards allowed) or by picking a running application from the *Session* dropdown under *"Add from currently active sessions"* and clicking *Add executable*. OBS itself is never captured, and neither is a program OBS was started from (a launcher, for instance): capturing an application takes everything it started along with it, and that would include OBS.
 
 **Capture everything except some applications** — same mode, tick *"Capture all audio EXCEPT sessions from the selected executables"*. Remember to disable Desktop Audio (see the note above), or you will hear everything twice.
 
@@ -80,7 +80,7 @@ Things to know about exclude mode, all down to Windows only being able to leave 
 - **Several excluded applications at once.** If two or more unrelated excluded applications are running, Windows cannot leave out both, so the source falls back to capturing every other application's audio session one by one. In that state OBS's own audio is not captured, and neither are system sounds or programs without an audio session of their own.
 - **Browser sources.** A Browser Source with *"Control audio via OBS"* unticked plays from OBS's process, so with the points above whether it is captured depends on which excluded applications are running. Tick *"Control audio via OBS"* and it goes through OBS's mixer like any other source, always.
 
-**Hotkey mode** — switch the mode to *"Capture foreground window with hotkey"*, then assign the two hotkeys in **Settings → Hotkeys** under this source: *"Capture foreground window"* and *"Deactivate capture"*. (Those are the plugin's hotkeys — not the standard *Show*/*Hide* entries listed above them, which only toggle the source's visibility.) Focus the application you want and press the capture hotkey. Pressing it while an OBS window, the desktop/taskbar or the program that launched OBS is focused does nothing: capturing any of those would capture OBS itself.
+**Hotkey mode** — switch the mode to *"Capture foreground window with hotkey"*, then assign the two hotkeys in **Settings → Hotkeys** under this source: *"Capture foreground window"* and *"Deactivate capture"*. (They are listed under the source's own name, next to *Mute*/*Unmute* — not the *Show*/*Hide* entries listed under each scene, which only toggle the source's visibility.) Focus the application you want and press the capture hotkey. The capture follows that application, not the window: it goes on until you press the other hotkey or the application exits, even if the window you pressed it on is closed. Pressing it while an OBS window, the desktop/taskbar or the program that launched OBS is focused does nothing: capturing any of those would capture OBS itself.
 
 ### Apps that play audio from more than one process
 
@@ -92,7 +92,7 @@ Some applications route part of their audio through a separate process with a di
 | Microsoft Teams (new) | runs as its own process, not `Teams.exe` | `ms-teams.exe` |
 | Games behind launchers | launcher sounds vs. game audio are separate trees | one entry per executable |
 
-The universal trick: while the missing audio is actually playing, open the source's properties and check the **active sessions** dropdown — whatever process is producing that audio appears there under its real name; add it. The status line also lists entries that match no running session, which is usually a typo.
+The universal trick: while the missing audio is actually playing, open the source's properties and check the **Session** dropdown — whatever process is producing that audio appears there under its real name; add it. The status line also lists entries that match no running session, which is usually a typo, or an application that is not running yet.
 
 ## Building
 
@@ -125,7 +125,7 @@ Release binaries are built by CI against the **OBS 28.0.0** headers on purpose: 
 - **"Windows protected your PC" when running the installer** — the binaries are not code-signed yet, so SmartScreen has no reputation for them. Choose "More info" → "Run anyway", and verify the download against the `SHA256SUMS.txt` published with each release if you want to be sure it was not tampered with.
 - **Source not showing up** — check the OBS log (Help → Log Files) for a `[win-capture-audio]` line. If absent, look for a "Skipping module 'win-capture-audio'" line (OBS 32+: the plugin is disabled in Tools → Plugin Manager); otherwise the DLL is in the wrong directory — see the layout above.
 - **No audio captured** — make sure the target application is actually playing audio and appears in the Windows volume mixer. The capture attaches per audio session; an app that has not opened an audio stream yet has nothing to capture.
-- **Hotkey does nothing** — make sure you bound the plugin's own hotkeys (*"Capture foreground window"* / *"Deactivate capture"*) for the source, not the generic *Show*/*Hide* ones.
+- **Hotkey does nothing** — make sure you bound the plugin's own hotkeys (*"Capture foreground window"* / *"Deactivate capture"*) under the source's own name, not the *Show*/*Hide* entries listed under the scene.
 - **Crackling or dropouts** — set the source's *Latency* to *Normal*, and make sure OBS's *Low Latency Audio Buffering Mode* checkbox (in Settings; its tab depends on the OBS version) is off — OBS itself warns that it can make sources glitch. If it persists, report it with a log.
 
 Found a bug? [Open an issue](../../issues) and attach your OBS log.
