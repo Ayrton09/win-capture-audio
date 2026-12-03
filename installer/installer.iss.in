@@ -48,7 +48,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [CustomMessages]
 english.OldUninstallFailed=The previous version could not be removed (error %1). Setup will install over it; if the plugin misbehaves afterwards, uninstall it from Windows Settings and run this installer again.
-spanish.OldUninstallFailed=No se pudo quitar la versión anterior (error %1). El instalador la reemplazará igual; si el plugin falla después, desinstálalo desde Configuración de Windows y vuelve a ejecutar este instalador.
+spanish.OldUninstallFailed=No se pudo quitar la versión anterior (error %1). El instalador la reemplazará de todos modos; si el plugin falla después, desinstálelo desde Configuración de Windows y vuelva a ejecutar este instalador.
 
 [Files]
 Source: "@RELEASE_DIR@/*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -61,8 +61,8 @@ Type: files;          Name: "{code:GetLegacyObsDir}\obs-plugins\64bit\win-captur
 Type: files;          Name: "{code:GetLegacyObsDir}\obs-plugins\64bit\win-capture-audio.pdb"; Check: LegacyObsDirFound
 Type: filesandordirs; Name: "{code:GetLegacyObsDir}\data\obs-plugins\win-capture-audio";      Check: LegacyObsDirFound
 ; Uninstallers that 2.3.0 - 2.3.3 kept next to the plugin (see UninstallFilesDir).
-Type: files;          Name: "{app}\unins*.exe"
-Type: files;          Name: "{app}\unins*.dat"
+Type: files;          Name: "{app}\unins000.exe"
+Type: files;          Name: "{app}\unins000.dat"
 
 [Icons]
 Name: "{group}\{cm:ProgramOnTheWeb,{#MyAppName}}"; Filename: "{#MyAppURL}"
