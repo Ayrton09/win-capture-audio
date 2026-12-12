@@ -111,7 +111,7 @@ Same mode, with *"Capture all audio EXCEPT sessions from the selected executable
 Things to know about exclude mode, all down to Windows only being able to leave out one process tree per capture:
 
 - **OBS's own audio.** While the excluded applications that are running form a single process tree, the capture leaves out *that* tree, so whatever OBS itself plays is captured too, including audio monitoring. **Don't set an exclude-mode source to "Monitor and Output" or "Monitor Only"**: it would capture its own monitored output and feed back. While no excluded application is running, OBS's own process is the one left out instead.
-- **Several excluded applications at once.** If two or more unrelated excluded applications are running, Windows cannot leave out both, so the source falls back to capturing every other application's audio session one by one. In that state OBS's own audio is not captured, and neither are system sounds or programs without an audio session of their own.
+- **Several excluded applications at once.** If two or more unrelated excluded applications are running, Windows cannot leave out both, so the source falls back to capturing every other application's audio session one by one. In that state OBS's own audio is not captured, and neither are system sounds or programs without an audio session of their own. Programs started by an excluded application are left out in both cases, whatever their executable is called.
 - **Browser sources.** A Browser Source with *"Control audio via OBS"* unticked plays from OBS's process, so with the points above whether it is captured depends on which excluded applications are running. Tick *"Control audio via OBS"* and it goes through OBS's mixer like any other source, always.
 
 ### Hotkey mode

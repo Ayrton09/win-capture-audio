@@ -91,6 +91,9 @@ Write-Step "Target libobs version: $ObsVersion"
 
 $stampFile = Join-Path $OutDir 'sdk-stamp.txt'
 $stamp = "$ObsVersion|$((Get-Item $obsDll).Length)|$((Get-Item $obsDll).LastWriteTimeUtc.Ticks)"
+# An SDK counts as current for a requested hash only if it was built from a
+# tarball verified against that same hash.
+if ($ExpectedSha256) { $stamp += "|sha256=$($ExpectedSha256.ToLowerInvariant())" }
 if (-not $Force -and (Test-Path $stampFile) -and ((Get-Content $stampFile -Raw).Trim() -eq $stamp)) {
     Write-Step "SDK already up to date ($OutDir) - nothing to do."
     return
@@ -134,6 +137,9 @@ $includeDir = Join-Path $OutDir 'include'
 $libDir     = Join-Path $OutDir 'lib'
 $tmpDir     = Join-Path $OutDir '.tmp'
 
+# The stamp goes first: if anything below fails, the half-built SDK must not
+# be taken for a finished one on the next run.
+if (Test-Path $stampFile) { Remove-Item $stampFile -Force }
 foreach ($d in $includeDir, $libDir) {
     if (Test-Path $d) { Remove-Item $d -Recurse -Force }
 }

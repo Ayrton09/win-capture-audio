@@ -102,14 +102,20 @@ static bool MatchesAnyExecutable(const std::set<std::string> &patterns, const st
 // non-session processes too: a session pid's capture-relevant ancestor can sit
 // behind any number of session-less intermediates (game -> launcher -> child),
 // and a parents-of-sessions-only map cannot see across them.
-static std::unordered_map<DWORD, DWORD> GetProcessParents()
+//
+// Nothing when the process list cannot be read, or cannot be read to its end.
+// An empty or cut short map would say that processes have no parent, and every
+// decision built on it - what an excluded application started, what OBS
+// descends from, which captures already cover one another - would quietly
+// come out wrong.
+static std::optional<std::unordered_map<DWORD, DWORD>> GetProcessParents()
 {
 	std::unordered_map<DWORD, DWORD> parent_map;
 
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) {
 		warn("CreateToolhelp32Snapshot failed (%lu)", GetLastError());
-		return parent_map;
+		return std::nullopt;
 	}
 
 	wil::unique_handle handle{snapshot};
@@ -120,6 +126,14 @@ static std::unordered_map<DWORD, DWORD> GetProcessParents()
 	for (bool ret = Process32FirstW(handle.get(), &info); ret;
 	     ret = Process32NextW(handle.get(), &info))
 		parent_map[info.th32ProcessID] = info.th32ParentProcessID;
+
+	// A complete walk ends with ERROR_NO_MORE_FILES, and always contains at
+	// least this process.
+	const DWORD end = GetLastError();
+	if (end != ERROR_NO_MORE_FILES || !parent_map.contains(GetCurrentProcessId())) {
+		warn("reading the process list failed (%lu)", end);
+		return std::nullopt;
+	}
 
 	return parent_map;
 }
@@ -177,11 +191,16 @@ static ProcessState QueryProcess(DWORD pid, ULONGLONG &created)
 	return ProcessState::Alive;
 }
 
-std::set<DWORD>
+std::optional<std::set<DWORD>>
 AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
-				     const std::set<DWORD> &exclude_pids)
+				     const std::set<DWORD> &exclude_pids,
+				     const std::set<DWORD> &excluded_trees)
 {
-	auto parents = GetProcessParents();
+	auto process_parents = GetProcessParents();
+	if (!process_parents)
+		return std::nullopt;
+
+	const auto &parents = *process_parents;
 
 	// WASAPI process loopback captures the whole process tree, so any
 	// candidate that is an ancestor of an excluded pid - at any depth, not
@@ -193,6 +212,15 @@ AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 			return false;
 		});
 	}
+
+	// The other direction: a candidate started by an excluded application
+	// belongs to that application's tree, whatever its executable is called.
+	// Windows leaves the whole tree out when it excludes one natively, and
+	// the per-application fallback has to agree with it.
+	std::erase_if(candidates, [&](DWORD pid) {
+		return AnyAncestor(parents, pid,
+				   [&](DWORD ancestor) { return excluded_trees.contains(ancestor); });
+	});
 
 	// A candidate whose ancestor chain reaches another candidate is covered
 	// by that ancestor's capture; only chain-tops become capture roots.
@@ -245,6 +273,8 @@ void AudioCapture::StopCapture()
 	for (auto pid : pids)
 		helper_manager.UnRegisterMixer(pid, capture_exclude, &mixer.value());
 
+	decided_for.reset();
+
 	auto lock = pids_section.lock();
 	pids.clear();
 	capture_exclude = false;
@@ -260,11 +290,17 @@ std::pair<std::set<DWORD>, bool> AudioCapture::GetCaptureState()
 
 void AudioCapture::WorkerUpdate()
 {
+	retry_update = false;
+
 	auto config_lock = config_section.lock();
 	auto config = this->config;
 	config_lock.reset();
 
 	if (config.mode == MODE_HOTKEY) {
+		// Whatever is captured from here on was picked with the hotkey, not
+		// worked out from the session mode settings.
+		decided_for.reset();
+
 		if (config.hotkey_pid == 0) {
 			StopCapture();
 			return;
@@ -294,13 +330,45 @@ void AudioCapture::WorkerUpdate()
 		return;
 	}
 
+	// What to do when what should be captured cannot be worked out: no session
+	// list that can be trusted, or no process list. Anything that leaves
+	// applications out is stopped, because guessing there can let an excluded
+	// application into the recording. A capture of listed applications was
+	// decided from good information and is harmless to keep, so it stays as
+	// it is until the next update can decide again - but only while it still
+	// answers the settings it was decided for: after a change it would be
+	// capturing what the user has just taken off the list.
+	const CaptureDecision wanted{config.exclude, config.executables};
+	auto cannot_decide = [&] {
+		if (config.exclude || capture_exclude || decided_for != wanted)
+			StopCapture();
+	};
+
+	// Nothing tells us when the process list becomes readable again, so ask
+	// again shortly instead of waiting for the next session to come or go.
+	auto no_process_list = [&] {
+		cannot_decide();
+		retry_update = true;
+	};
+
+	auto start = [&](const std::set<DWORD> &new_pids, bool exclude) {
+		StartCapture(new_pids, exclude);
+		decided_for = wanted;
+	};
+
+	// An empty list from a monitor that is still starting, or that has
+	// stopped, says nothing about what is playing: exclude mode would take it
+	// for "none of the excluded applications is running" and capture the
+	// whole system, the excluded applications included. The monitor notifies
+	// us when it becomes ready and when it stops, which brings us back here.
 	auto *monitor = SessionMonitor::Instance();
-	if (!monitor) {
-		StopCapture();
+	auto ready_sessions = monitor ? monitor->GetReadySessions() : std::nullopt;
+	if (!ready_sessions) {
+		cannot_decide();
 		return;
 	}
 
-	auto sessions = monitor->GetSessions();
+	const auto &sessions = *ready_sessions;
 
 	std::set<DWORD> capture_pids;
 	std::set<DWORD> exclude_pids;
@@ -336,9 +404,13 @@ void AudioCapture::WorkerUpdate()
 			// excluded executables resolve to one process tree; otherwise
 			// fall back to enumerating everything that should be captured.
 			auto excluded_roots = AudioCapture::DeDuplicateCaptureList(exclude_pids);
+			if (!excluded_roots) {
+				no_process_list();
+				return;
+			}
 
-			if (excluded_roots.size() == 1) {
-				StartCapture(excluded_roots, true);
+			if (excluded_roots->size() == 1) {
+				start(*excluded_roots, true);
 				return;
 			}
 		} else {
@@ -350,7 +422,7 @@ void AudioCapture::WorkerUpdate()
 			// by excluding our own process tree instead - it always exists,
 			// can never match a target, and keeps OBS's own audio
 			// monitoring out of the capture.
-			StartCapture({self}, true);
+			start({self}, true);
 			return;
 		}
 	}
@@ -362,13 +434,19 @@ void AudioCapture::WorkerUpdate()
 	auto keep_out = config.exclude ? exclude_pids : std::set<DWORD>();
 	keep_out.insert(self);
 
-	auto roots = AudioCapture::DeDuplicateCaptureList(capture_pids, keep_out);
-	if (roots.size() == 0) {
+	auto roots = AudioCapture::DeDuplicateCaptureList(
+		capture_pids, keep_out, config.exclude ? exclude_pids : std::set<DWORD>());
+	if (!roots) {
+		no_process_list();
+		return;
+	}
+
+	if (roots->size() == 0) {
 		StopCapture();
 		return;
 	}
 
-	StartCapture(roots, false);
+	start(*roots, false);
 }
 
 bool AudioCapture::Tick(const MSG &msg)
@@ -418,18 +496,49 @@ void AudioCapture::Run()
 	// So here send Update again to make sure Tick() can be called once.
 	PostThreadMessageA(GetCurrentThreadId(), CaptureEvents::Update, NULL, NULL);
 
+	// How long to wait before an update that could not read the process list
+	// is tried again. Doubles while it keeps failing, so a lasting failure
+	// costs a snapshot and a log line once a minute, not every two seconds.
+	constexpr DWORD first_retry_delay = 2000;
+	constexpr DWORD max_retry_delay = 60000;
+	DWORD retry_delay = first_retry_delay;
+
 	bool shutdown = false;
 	while (!shutdown) {
-		auto ret = GetMessage(&msg, reinterpret_cast<HWND>(-1), 0, 0);
-		if (ret == 0 || ret == -1) {
-			debug("shutting down");
-			break;
+		bool timed_retry = false;
+
+		if (!retry_update) {
+			retry_delay = first_retry_delay;
+
+			auto ret = GetMessage(&msg, reinterpret_cast<HWND>(-1), 0, 0);
+			if (ret == 0 || ret == -1) {
+				debug("shutting down");
+				break;
+			}
+		} else if (PeekMessage(&msg, reinterpret_cast<HWND>(-1), 0, 0, PM_REMOVE)) {
+			if (msg.message == WM_QUIT) {
+				debug("shutting down");
+				break;
+			}
+		} else {
+			// Nothing queued: sleep until a message arrives or the retry is
+			// due. The wait only wakes for messages posted after the peek
+			// above, which is why the queue is checked first.
+			if (MsgWaitForMultipleObjects(0, nullptr, FALSE, retry_delay,
+						      QS_POSTMESSAGE) != WAIT_TIMEOUT)
+				continue;
+
+			retry_delay = std::min(retry_delay * 2, max_retry_delay);
+			timed_retry = true;
 		}
 
 		// An escaping exception would std::terminate all of OBS; one failed
 		// update must not kill the worker for the rest of the session.
 		try {
-			shutdown = Tick(msg);
+			if (timed_retry)
+				WorkerUpdate();
+			else
+				shutdown = Tick(msg);
 		} catch (const wil::ResultException &e) {
 			error("failed to process event %u: %s", msg.message, e.what());
 		} catch (const std::exception &e) {
@@ -522,11 +631,19 @@ void AudioCapture::HotkeyStart()
 	if (window)
 		GetWindowThreadProcessId(window, &window_pid);
 	const DWORD self = GetCurrentProcessId();
+
+	// Without the process list there is no telling whether the target's tree
+	// contains OBS; leave things as they are and let the user press again.
+	auto parents = GetProcessParents();
+	if (window_pid != 0 && window_pid != self && !parents) {
+		info("ignoring hotkey: could not read the process list");
+		return;
+	}
+
 	const bool contains_obs =
 		window_pid == self ||
 		(window_pid != 0 &&
-		 AnyAncestor(GetProcessParents(), self,
-			     [&](DWORD ancestor) { return ancestor == window_pid; }));
+		 AnyAncestor(*parents, self, [&](DWORD ancestor) { return ancestor == window_pid; }));
 
 	ULONGLONG created = 0;
 	if (window_pid != 0 && !contains_obs)
@@ -619,7 +736,7 @@ AudioCapture::AudioCapture(obs_data_t *settings, obs_source_t *source) : source{
 		if (auto *monitor = SessionMonitor::Instance())
 			monitor->UnRegisterEvent(worker_tid);
 
-		PostThreadMessageA(worker_tid, CaptureEvents::Shutdown, NULL, NULL);
+		PostShutdownMessage(worker_tid, CaptureEvents::Shutdown);
 		worker_thread.join();
 		throw;
 	}
@@ -653,7 +770,7 @@ AudioCapture::~AudioCapture()
 
 	if (worker_thread.joinable()) {
 		worker_ready.wait();
-		PostThreadMessageA(worker_tid, CaptureEvents::Shutdown, NULL, NULL);
+		PostShutdownMessage(worker_tid, CaptureEvents::Shutdown);
 		worker_thread.join();
 	}
 

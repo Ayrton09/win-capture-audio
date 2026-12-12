@@ -110,6 +110,15 @@ private:
 	// helper captures everything else; otherwise `pids` are captured directly.
 	bool capture_exclude = false;
 
+	// The settings (exclude, executables) the running session mode capture
+	// was worked out from. Worker thread only.
+	using CaptureDecision = std::pair<bool, std::set<std::string>>;
+	std::optional<CaptureDecision> decided_for;
+
+	// Set when an update could not read the process list; the worker then
+	// runs another one after a short wait. Worker thread only.
+	bool retry_update = false;
+
 	void StartCapture(const std::set<DWORD> &new_pids, bool exclude);
 	void StopCapture();
 
@@ -121,8 +130,13 @@ private:
 public:
 	obs_source_t *GetSource() { return source; }
 
-	static std::set<DWORD> DeDuplicateCaptureList(const std::set<DWORD> &pids,
-						      const std::set<DWORD> &exclude = {});
+	// pids minus every ancestor of an `exclude` pid, minus everything that
+	// descends from an `excluded_trees` pid, reduced to the tops of the
+	// process trees that remain. Nothing when the process list cannot be
+	// read.
+	static std::optional<std::set<DWORD>>
+	DeDuplicateCaptureList(const std::set<DWORD> &pids, const std::set<DWORD> &exclude = {},
+			       const std::set<DWORD> &excluded_trees = {});
 
 	void Update(obs_data_t *settings);
 

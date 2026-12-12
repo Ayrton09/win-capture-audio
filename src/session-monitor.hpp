@@ -5,12 +5,17 @@
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 
+#include <malloc.h>
+
+#include <atomic>
+#include <mutex>
 #include <thread>
 #include <string>
 #include <memory>
 #include <optional>
 #include <unordered_map>
 #include <set>
+#include <vector>
 
 #include <wil/com.h>
 #include <wrl/implements.h>
@@ -46,13 +51,158 @@ template<> struct hash<SessionKey> {
 };
 }
 
+// How the notification callbacks hand their events to the monitor thread.
+//
+// Windows calls them on its own threads and they must not block, so an event
+// is pushed onto a lock-free list and the monitor is woken; no callback ever
+// waits for the monitor or for another callback. The monitor's message queue
+// is not used for this: it holds a fixed number of messages and rejects the
+// rest, and an event - an application that started playing, a device that
+// went away - is reported only once. There is a single list, so the monitor
+// sees every event in the order it was handed over.
+class MonitorEvents {
+private:
+	struct Node {
+		SLIST_ENTRY entry; // must stay first
+		UINT message;
+		WPARAM wparam;
+	};
+
+	// Newest first; pushed by the callbacks, emptied by the monitor thread.
+	SLIST_HEADER incoming;
+	wil::unique_event wake;
+
+	std::atomic<bool> open{false};
+	std::atomic<long> posting{0};
+	std::atomic<long> pending{0};
+	// Events refused, by reason; the monitor thread reports them.
+	std::atomic<long> dropped_full{0};
+	std::atomic<long> dropped_no_memory{0};
+
+	// Monitor thread only: what it has taken off the list, oldest first. The
+	// same nodes, relinked; taking an event allocates nothing.
+	PSLIST_ENTRY ordered = nullptr;
+
+	// Events handed over and not yet taken. Far beyond anything a running
+	// monitor falls behind by; only a monitor that never comes back could
+	// reach it.
+	static constexpr long max_pending = 100000;
+
+	static void Free(Node *node) { _aligned_free(node); }
+
+public:
+	MonitorEvents() { InitializeSListHead(&incoming); }
+
+	~MonitorEvents()
+	{
+		while (auto entry = InterlockedPopEntrySList(&incoming))
+			Free(reinterpret_cast<Node *>(entry));
+
+		while (ordered) {
+			auto node = reinterpret_cast<Node *>(ordered);
+			ordered = ordered->Next;
+			Free(node);
+		}
+	}
+
+	MonitorEvents(const MonitorEvents &) = delete;
+	MonitorEvents &operator=(const MonitorEvents &) = delete;
+
+	// On the monitor thread, before anything can post.
+	void Open()
+	{
+		wake.create(wil::EventOptions::None);
+		open = true;
+	}
+
+	// Signaled whenever an event has been handed over.
+	HANDLE WakeHandle() { return wake.get(); }
+
+	// False when the event was not taken; the caller still owns whatever
+	// wparam points at. Never waits.
+	bool Post(UINT message, WPARAM wparam)
+	{
+		++posting;
+		bool taken = false;
+
+		if (open) {
+			if (++pending > max_pending) {
+				--pending;
+				++dropped_full;
+			} else if (auto node = static_cast<Node *>(_aligned_malloc(
+					   sizeof(Node), MEMORY_ALLOCATION_ALIGNMENT))) {
+				node->message = message;
+				node->wparam = wparam;
+				InterlockedPushEntrySList(&incoming, &node->entry);
+				taken = true;
+			} else {
+				--pending;
+				++dropped_no_memory;
+			}
+
+			// Also for a refused event, so that the monitor reports it now
+			// rather than whenever the next event happens to arrive.
+			SetEvent(wake.get());
+		}
+
+		--posting;
+		return taken;
+	}
+
+	// The oldest event, if any. Monitor thread only.
+	bool Take(MSG &msg) noexcept
+	{
+		if (long lost = dropped_full.exchange(0))
+			error("%ld audio session event(s) were lost while the session monitor "
+			      "was not responding",
+			      lost);
+
+		if (long lost = dropped_no_memory.exchange(0))
+			error("%ld audio session event(s) were lost: out of memory", lost);
+
+		if (!ordered) {
+			// The list comes off newest first; turn it around in place.
+			auto entry = InterlockedFlushSList(&incoming);
+			while (entry) {
+				auto next = entry->Next;
+				entry->Next = ordered;
+				ordered = entry;
+				entry = next;
+			}
+		}
+
+		if (!ordered)
+			return false;
+
+		auto node = reinterpret_cast<Node *>(ordered);
+		ordered = ordered->Next;
+
+		msg = {};
+		msg.message = node->message;
+		msg.wParam = node->wparam;
+		Free(node);
+		--pending;
+		return true;
+	}
+
+	// No event is taken from here on: every Post that returns after this has
+	// either left its event where Take still finds it, or refused it. Monitor
+	// thread only.
+	void Close()
+	{
+		open = false;
+		while (posting != 0)
+			YieldProcessor();
+	}
+};
+
 class DeviceNotificationClient
 	: public RuntimeClass<RuntimeClassFlags<ClassicCom>, FtmBase, IMMNotificationClient> {
 private:
-	DWORD worker_tid;
+	MonitorEvents *events = nullptr;
 
 public:
-	void SetWorkerThreadId(DWORD tid) { worker_tid = tid; }
+	void SetEvents(MonitorEvents *monitor_events) { events = monitor_events; }
 
 	STDMETHOD(OnDefaultDeviceChanged)
 	(EDataFlow flow, ERole role, LPCWSTR device_id) { return S_OK; }
@@ -60,8 +210,7 @@ public:
 	STDMETHOD(OnDeviceAdded)(LPCWSTR device_id)
 	{
 		auto id = new std::wstring(device_id);
-		if (!PostThreadMessageA(worker_tid, SessionEvents::DeviceAdded,
-					reinterpret_cast<WPARAM>(id), NULL))
+		if (!events->Post(SessionEvents::DeviceAdded, reinterpret_cast<WPARAM>(id)))
 			delete id;
 		return S_OK;
 	}
@@ -69,8 +218,7 @@ public:
 	STDMETHOD(OnDeviceRemoved)(LPCWSTR device_id)
 	{
 		auto id = new std::wstring(device_id);
-		if (!PostThreadMessageA(worker_tid, SessionEvents::DeviceRemoved,
-					reinterpret_cast<WPARAM>(id), NULL))
+		if (!events->Post(SessionEvents::DeviceRemoved, reinterpret_cast<WPARAM>(id)))
 			delete id;
 		return S_OK;
 	}
@@ -81,7 +229,7 @@ public:
 		UINT code = new_state == DEVICE_STATE_ACTIVE ? SessionEvents::DeviceAdded
 							     : SessionEvents::DeviceRemoved;
 
-		if (!PostThreadMessageA(worker_tid, code, reinterpret_cast<WPARAM>(id), NULL))
+		if (!events->Post(code, reinterpret_cast<WPARAM>(id)))
 			delete id;
 
 		return S_OK;
@@ -95,16 +243,15 @@ class SessionNotificationClient
 	: public RuntimeClass<RuntimeClassFlags<ClassicCom>, FtmBase, IAudioSessionNotification> {
 
 private:
-	DWORD worker_tid;
+	MonitorEvents *events;
 
 public:
-	SessionNotificationClient(DWORD worker_tid) : worker_tid{worker_tid} {};
+	SessionNotificationClient(MonitorEvents *events) : events{events} {};
 
 	STDMETHOD(OnSessionCreated)(IAudioSessionControl *session)
 	{
 		session->AddRef();
-		if (!PostThreadMessageA(worker_tid, SessionEvents::SessionAdded,
-					reinterpret_cast<WPARAM>(session), NULL))
+		if (!events->Post(SessionEvents::SessionAdded, reinterpret_cast<WPARAM>(session)))
 			session->Release();
 		return S_OK;
 	}
@@ -113,12 +260,12 @@ public:
 class SessionEventNotificationClient
 	: public RuntimeClass<RuntimeClassFlags<ClassicCom>, FtmBase, IAudioSessionEvents> {
 private:
-	DWORD worker_tid;
+	MonitorEvents *events;
 	SessionKey session_key;
 
 public:
-	SessionEventNotificationClient(DWORD worker_tid, const SessionKey &session_key)
-		: worker_tid{worker_tid}, session_key{session_key}
+	SessionEventNotificationClient(MonitorEvents *events, const SessionKey &session_key)
+		: events{events}, session_key{session_key}
 	{
 	}
 
@@ -141,8 +288,7 @@ public:
 	STDMETHOD(OnSessionDisconnected)(AudioSessionDisconnectReason reason)
 	{
 		auto session_key_msg = new SessionKey(session_key);
-		if (!PostThreadMessageA(worker_tid, SessionEvents::SessionExpired,
-					reinterpret_cast<WPARAM>(session_key_msg), NULL))
+		if (!events->Post(SessionEvents::SessionExpired, reinterpret_cast<WPARAM>(session_key_msg)))
 			delete session_key_msg;
 		return S_OK;
 	}
@@ -154,8 +300,7 @@ public:
 	{
 		if (new_state == AudioSessionStateExpired) {
 			auto session_key_msg = new SessionKey(session_key);
-			if (!PostThreadMessageA(worker_tid, SessionEvents::SessionExpired,
-						reinterpret_cast<WPARAM>(session_key_msg), NULL))
+			if (!events->Post(SessionEvents::SessionExpired, reinterpret_cast<WPARAM>(session_key_msg)))
 				delete session_key_msg;
 		}
 
@@ -165,8 +310,6 @@ public:
 
 class DeviceWatcher {
 private:
-	DWORD worker_tid;
-
 	std::wstring device_id;
 	wil::com_ptr<IMMDevice> device;
 
@@ -175,8 +318,17 @@ private:
 
 	SessionNotificationClient session_notification_client;
 
+	// The sessions that already existed when the watcher was created.
+	std::vector<wil::com_ptr<IAudioSessionControl>> initial_sessions;
+
 public:
-	DeviceWatcher(std::wstring device_id, wil::com_ptr<IMMDevice> device, DWORD worker_tid);
+	DeviceWatcher(std::wstring device_id, wil::com_ptr<IMMDevice> device,
+		      MonitorEvents *events);
+
+	std::vector<wil::com_ptr<IAudioSessionControl>> TakeInitialSessions()
+	{
+		return std::move(initial_sessions);
+	}
 
 	// The notification client member is registered with WASAPI by address, so
 	// this object must never be copied or moved.
@@ -198,7 +350,8 @@ private:
 	std::string ResolveExecutable();
 
 public:
-	SessionWatcher(DWORD worker_tid, const wil::com_ptr<IAudioSessionControl> &session_control);
+	SessionWatcher(MonitorEvents *events,
+		       const wil::com_ptr<IAudioSessionControl> &session_control);
 
 	// Registered with WASAPI by address; must never be copied or moved.
 	SessionWatcher(const SessionWatcher &) = delete;
@@ -226,8 +379,15 @@ private:
 	std::unordered_map<SessionKey, std::string> sessions_list;
 
 	std::thread worker_thread;
-	DWORD worker_tid;
+	DWORD worker_tid = 0;
 	wil::unique_event worker_ready{wil::EventOptions::ManualReset};
+
+	// True once the sessions that existed at startup are all listed, and for
+	// as long as the monitor keeps running. Stays false if it never started.
+	std::atomic<bool> ready{false};
+
+	// Declared before everything that posts to it.
+	MonitorEvents events;
 
 	DeviceNotificationClient device_notification_client;
 	wil::com_ptr<IMMDeviceEnumerator> enumerator;
@@ -238,6 +398,8 @@ private:
 	void Init();
 	void UnInit();
 	void DrainQueue();
+	void Teardown();
+	void MarkReady();
 
 	void AddDevice(MSG msg);
 	void AddDevice(std::wstring id, wil::com_ptr<IMMDevice> device);
@@ -246,6 +408,7 @@ private:
 	void RemoveDevice(std::wstring id);
 
 	void AddSession(MSG msg);
+	void AddSession(const wil::com_ptr<IAudioSessionControl> &session_control);
 	void RemoveSession(MSG msg);
 
 	void Run();
@@ -264,4 +427,15 @@ public:
 	void UnRegisterEvent(DWORD client_tid);
 
 	std::unordered_map<SessionKey, std::string> GetSessions();
+
+	// An empty session list only means "nothing is playing" while the monitor
+	// is ready. Before the sessions that existed at startup are listed, or
+	// once the monitor has stopped, it means "unknown", and exclude mode must
+	// not read that as "nothing to leave out".
+	bool IsReady() const { return ready.load(); }
+
+	// The session list, or nothing while the monitor is not ready. One call
+	// under one lock: checking IsReady() and then reading the list could see
+	// the monitor stop in between and take the emptied list for a real one.
+	std::optional<std::unordered_map<SessionKey, std::string>> GetReadySessions();
 };

@@ -241,15 +241,32 @@ void Mixer::Run()
 
 void Mixer::SubmitPacket(UINT64 timestamp, float *data, UINT32 num_frames)
 {
+	std::size_t report_dropped = 0;
+
 	auto lock = input_section.lock();
 
-	if (input_queue.size() >= max_queued_packets)
+	if (input_queue.size() >= max_queued_packets) {
 		input_queue.pop();
+		++dropped_packets;
+	}
 
 	auto &[_, buffer] = input_queue.emplace(timestamp, 0);
 	buffer.assign(data, data + num_frames * format.nChannels);
 
+	if (dropped_packets > 0) {
+		const ULONGLONG now = GetTickCount64();
+		if (last_drop_warning == 0 || now - last_drop_warning >= 5000) {
+			report_dropped = dropped_packets;
+			dropped_packets = 0;
+			last_drop_warning = now;
+		}
+	}
+
 	lock.reset();
+
+	if (report_dropped > 0)
+		warn("mix input queue full - %zu packet(s) discarded; the mixer is not keeping up",
+		     report_dropped);
 }
 
 static void CALLBACK post_tick(PVOID param, BOOLEAN)
@@ -276,6 +293,6 @@ Mixer::~Mixer()
 		warn("DeleteTimerQueueTimer failed (%lu)", GetLastError());
 
 	worker_ready.wait();
-	PostThreadMessageW(worker_tid, MixerEvents::Shutdown, NULL, NULL);
+	PostShutdownMessage(worker_tid, MixerEvents::Shutdown);
 	worker_thread.join();
 }

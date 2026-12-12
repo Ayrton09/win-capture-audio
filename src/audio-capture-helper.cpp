@@ -227,8 +227,17 @@ void AudioCaptureHelper::Capture(ULONGLONG &stream_started)
 void AudioCaptureHelper::CaptureSafe()
 {
 	// This thread does all the COM work; initialize COM here, not on the thread
-	// that constructed us.
-	auto couninit = wil::CoInitializeEx();
+	// that constructed us. Nothing may throw out of this function - it is the
+	// thread's entry point, and that would terminate OBS - so a failure here
+	// is reported like any other capture failure instead.
+	HRESULT com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	if (FAILED(com)) {
+		last_error = com;
+		error("COM initialization failed for pid %lu (0x%08lX)", pid,
+		      static_cast<unsigned long>(com));
+		return;
+	}
+	auto couninit = wil::scope_exit([] { ::CoUninitialize(); });
 
 	// Register with the multimedia scheduler so packet deadlines survive CPU
 	// contention (game + encoder): plain-priority threads getting starved is

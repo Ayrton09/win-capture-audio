@@ -52,6 +52,11 @@ private:
 	wil::critical_section input_section;
 	std::queue<std::tuple<UINT64, std::vector<float>>> input_queue;
 
+	// Packets discarded at the cap since the last warning about it, and when
+	// that warning was logged. Guarded by input_section.
+	std::size_t dropped_packets = 0;
+	ULONGLONG last_drop_warning = 0;
+
 	// When the last "timestamp ahead of the clock" warning was logged.
 	UINT64 last_future_warning = 0;
 

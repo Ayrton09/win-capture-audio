@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Exclude mode could capture everything if session monitoring was not
+  available.** An empty session list was always read as "none of the excluded
+  applications is running", also when the monitor had failed to start, was
+  still listing the sessions that already existed, or had stopped. The source
+  then captured the whole system, excluded applications included. It now
+  captures nothing until the list can be trusted. A source that captures
+  listed applications keeps what it was capturing, unless its settings have
+  changed since.
+- The sessions that already exist when the plugin loads, or when a device is
+  connected, are listed directly instead of through the monitor's message
+  queue, where a full queue could lose them.
+- If Windows could not list the running processes, or the list ended early,
+  the plugin went on as if processes had no parent: programs started by an
+  excluded application came back into an exclude-mode capture, an application
+  and the programs it had started were captured twice, and the check that
+  keeps OBS itself out was skipped. An exclude-mode source now stops until the
+  list can be read, and the hotkey ignores the press. A source that captures
+  listed applications keeps what it was capturing, unless its settings have
+  changed since. The source tries again on its own, after 2 seconds at first
+  and then less often.
+- A notification from Windows (an application that started playing, a session
+  that ended, a device that came or went) was dropped if the monitor's message
+  queue was full at that moment, and nothing reported it again: an excluded
+  application that started then could stay in an exclude-mode capture.
+  Notifications no longer go through that queue: each one is kept and
+  handled, in order, as soon as the monitor gets to it.
+- **Exclude mode with several excluded applications captured the programs
+  they had started.** With one excluded application running, Windows leaves
+  out its whole process tree. With two or more, the source captures the other
+  applications one by one, and a program started by an excluded application
+  under a different executable name was captured. It is now left out in both
+  cases.
+- OBS could wait forever while loading the plugin, or be terminated when a
+  capture started, if COM failed to initialize on one of the plugin's threads.
+  Both are now logged as errors.
+- A worker thread whose message queue was full when it was told to stop never
+  received the request, and OBS would hang waiting for it.
+- Session and device watchers are released on the monitor's own thread when
+  it stops, instead of later on the thread that unloads the plugin.
+- Audio discarded because the mixer was not keeping up is now reported in the
+  log.
+
+### Build
+
+- The SDK bootstrap script verified the headers' SHA-256 only when it had to
+  rebuild the SDK, so a cached SDK was accepted for any hash. The hash is now
+  part of what makes a cached SDK current, and a run that fails half way no
+  longer leaves a cache that looks complete.
+
 ## 2.3.9 — 2026-12-03
 
 ### Fixed

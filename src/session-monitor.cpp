@@ -26,11 +26,10 @@ SessionMonitor *SessionMonitor::Instance()
 }
 
 DeviceWatcher::DeviceWatcher(std::wstring device_id, wil::com_ptr<IMMDevice> device,
-			     DWORD worker_tid)
+			     MonitorEvents *events)
 	: device_id{device_id},
 	  device{device},
-	  worker_tid{worker_tid},
-	  session_notification_client{worker_tid}
+	  session_notification_client{events}
 {
 	THROW_IF_FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL,
 					 manager2.put_void()));
@@ -53,16 +52,11 @@ DeviceWatcher::DeviceWatcher(std::wstring device_id, wil::com_ptr<IMMDevice> dev
 			AudioSessionState state;
 			THROW_IF_FAILED(session->GetState(&state));
 
-			if (state != AudioSessionStateExpired) {
-				// One AddRef, owned by the posted message; AddSession takes
-				// it over. The second unconditional AddRef the old code did
-				// leaked every enumerated session.
-				session->AddRef();
-				if (!PostThreadMessageA(worker_tid, SessionEvents::SessionAdded,
-							reinterpret_cast<WPARAM>(session.get()),
-							NULL))
-					session->Release();
-			}
+			// Handed to the monitor directly once the watcher exists (this
+			// runs on the monitor's own thread). They used to be posted to
+			// its message queue, where a full queue lost them for good.
+			if (state != AudioSessionStateExpired)
+				initial_sessions.push_back(std::move(session));
 		}
 	} catch (...) {
 		manager2->UnregisterSessionNotification(&session_notification_client);
@@ -138,7 +132,7 @@ std::string SessionWatcher::ResolveExecutable()
 	return std::string("unknown");
 }
 
-SessionWatcher::SessionWatcher(DWORD worker_tid,
+SessionWatcher::SessionWatcher(MonitorEvents *events,
 			       const wil::com_ptr<IAudioSessionControl> &session_control)
 	: session_control{session_control}
 {
@@ -149,7 +143,7 @@ SessionWatcher::SessionWatcher(DWORD worker_tid,
 
 	THROW_IF_FAILED(GetSessionControl2()->GetProcessId(&pid));
 
-	notification_client.emplace(worker_tid, SessionKey(pid, session_id));
+	notification_client.emplace(events, SessionKey(pid, session_id));
 
 	THROW_IF_FAILED(
 		session_control->RegisterAudioSessionNotification(&notification_client.value()));
@@ -204,10 +198,15 @@ void SessionMonitor::UnInit()
 
 void SessionMonitor::DrainQueue()
 {
-	// Messages still queued when the worker exits own heap payloads (see the
+	// Events not handled when the worker exits own heap payloads (see the
 	// notification clients): release them instead of leaking at shutdown.
+	events.Close();
+
 	MSG msg;
 	while (PeekMessageA(&msg, reinterpret_cast<HWND>(-1), 0, 0, PM_REMOVE)) {
+	}
+
+	while (events.Take(msg)) {
 		switch (msg.message) {
 		case SessionEvents::DeviceAdded:
 		case SessionEvents::DeviceRemoved:
@@ -223,6 +222,44 @@ void SessionMonitor::DrainQueue()
 			break;
 		}
 	}
+}
+
+// Runs on the worker, before it leaves its COM scope: everything holding a COM
+// interface is released on the thread that created it, and no callback is
+// left registered that could post to a queue nobody reads any more.
+void SessionMonitor::Teardown()
+{
+	{
+		auto lock = sessions_lock.lock();
+		ready = false;
+		sessions_list.clear();
+	}
+
+	UnInit();
+	session_watchers.clear();
+	device_watchers.clear();
+	DrainQueue();
+	enumerator.reset();
+
+	// Sources still registered (none when the plugin is unloading) would
+	// otherwise keep a capture decided from a list nobody updates any more.
+	auto lock = callbacks_lock.lock();
+	for (auto [client_tid, msgs] : callbacks)
+		PostThreadMessageA(client_tid, std::get<1>(msgs), 0, 0);
+}
+
+void SessionMonitor::MarkReady()
+{
+	{
+		auto lock = sessions_lock.lock();
+		ready = true;
+	}
+
+	// Sources that updated before this point skipped their capture; have
+	// them look again now that the list can be trusted.
+	auto lock = callbacks_lock.lock();
+	for (auto [client_tid, msgs] : callbacks)
+		PostThreadMessageA(client_tid, std::get<0>(msgs), 0, 0);
 }
 
 void SessionMonitor::AddDevice(MSG msg)
@@ -258,8 +295,14 @@ void SessionMonitor::AddDevice(std::wstring id, wil::com_ptr<IMMDevice> device)
 	// must not take down session monitoring for every other device - this
 	// runs both from startup enumeration and from hotplug events.
 	try {
-		if (device_watchers.try_emplace(id, id, device, worker_tid).second)
-			debug("registered new device: %ls", id.c_str());
+		auto [it, inserted] = device_watchers.try_emplace(id, id, device, &events);
+		if (!inserted)
+			return;
+
+		debug("registered new device: %ls", id.c_str());
+
+		for (auto &session : it->second.TakeInitialSessions())
+			AddSession(session);
 	} catch (const wil::ResultException &e) {
 		error("skipping device %ls: %s", id.c_str(), e.what());
 	}
@@ -282,21 +325,25 @@ void SessionMonitor::RemoveDevice(std::wstring id)
 
 void SessionMonitor::AddSession(MSG msg)
 {
-	auto session_control_ptr = reinterpret_cast<IAudioSessionControl *>(msg.wParam);
-
+	// The message owns one reference; take it over.
 	wil::com_ptr<IAudioSessionControl> session_control;
-	*session_control.put() = session_control_ptr;
+	session_control.attach(reinterpret_cast<IAudioSessionControl *>(msg.wParam));
 
-	auto session_control2 = session_control.query<IAudioSessionControl2>();
-	if (session_control2->IsSystemSoundsSession() == S_OK)
-		return;
+	AddSession(session_control);
+}
 
+void SessionMonitor::AddSession(const wil::com_ptr<IAudioSessionControl> &session_control)
+{
 	std::wstring session_id;
 	DWORD pid;
 
 	std::string executable;
 
 	try {
+		auto session_control2 = session_control.query<IAudioSessionControl2>();
+		if (session_control2->IsSystemSoundsSession() == S_OK)
+			return;
+
 		wil::unique_cotaskmem_string session_id_raw;
 		THROW_IF_FAILED(session_control2->GetSessionIdentifier(session_id_raw.put()));
 
@@ -306,7 +353,7 @@ void SessionMonitor::AddSession(MSG msg)
 		if (session_watchers.contains({pid, session_id}))
 			return;
 
-		auto [it, inserted] = session_watchers.try_emplace({pid, session_id}, worker_tid,
+		auto [it, inserted] = session_watchers.try_emplace({pid, session_id}, &events,
 								   session_control);
 
 		if (!inserted)
@@ -371,15 +418,18 @@ void SessionMonitor::Run()
 {
 	// All COM work happens on this thread.
 	auto couninit = wil::CoInitializeEx();
+	auto teardown = wil::scope_exit([&] { Teardown(); });
 
 	// Written here rather than in the constructor so it is guaranteed visible
 	// before any COM callback can post to us.
 	worker_tid = GetCurrentThreadId();
-	device_notification_client.SetWorkerThreadId(worker_tid);
+	device_notification_client.SetEvents(&events);
 
 	// Force message queue creation
 	MSG msg;
 	PeekMessageA(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+
+	events.Open();
 
 	worker_ready.SetEvent();
 
@@ -389,17 +439,31 @@ void SessionMonitor::Run()
 		// Without a device enumerator there is nothing to monitor; leave no
 		// half-registered COM callbacks behind.
 		error("session monitor init failed: %s", e.what());
-		UnInit();
-		DrainQueue();
 		return;
 	}
 
+	// Init has listed every session that already existed.
+	MarkReady();
+
 	bool shutdown = false;
 	while (!shutdown) {
-		auto ret = GetMessage(&msg, reinterpret_cast<HWND>(-1), 0, 0);
-		if (ret == 0 || ret == -1) {
-			debug("shutting down");
-			break;
+		// Thread messages only carry the request to stop; the events come
+		// through their own list. Both are looked at before waiting, so
+		// whatever arrives in between is still signaled when the wait starts.
+		if (PeekMessage(&msg, reinterpret_cast<HWND>(-1), 0, 0, PM_REMOVE)) {
+			if (msg.message == WM_QUIT) {
+				debug("shutting down");
+				break;
+			}
+		} else if (!events.Take(msg)) {
+			HANDLE wake = events.WakeHandle();
+			if (MsgWaitForMultipleObjects(1, &wake, FALSE, INFINITE, QS_ALLINPUT) ==
+			    WAIT_FAILED) {
+				error("session monitor wait failed (%lu)", GetLastError());
+				break;
+			}
+
+			continue;
 		}
 
 		// One flaky device or session must not kill the monitor for the
@@ -433,17 +497,22 @@ void SessionMonitor::Run()
 			error("failed to process event %u: %s", msg.message, e.what());
 		}
 	}
-
-	UnInit();
-	DrainQueue();
 }
 
 void SessionMonitor::SafeRun()
 {
+	// The constructor waits for this event. Run sets it once the thread id is
+	// published; set it on every way out as well, or a failure before that
+	// point (COM refusing to initialize) leaves the constructor, and with it
+	// OBS's module loading, waiting forever.
+	auto signal_ready = worker_ready.SetEvent_scope_exit();
+
 	try {
 		Run();
 	} catch (const wil::ResultException &e) {
-		error("%s", e.what());
+		error("session monitor stopped: %s", e.what());
+	} catch (const std::exception &e) {
+		error("session monitor stopped: %s", e.what());
 	}
 }
 
@@ -459,7 +528,8 @@ SessionMonitor::SessionMonitor()
 SessionMonitor::~SessionMonitor()
 {
 	worker_ready.wait();
-	PostThreadMessageW(worker_tid, SessionEvents::Shutdown, NULL, NULL);
+	if (worker_tid != 0)
+		PostShutdownMessage(worker_tid, SessionEvents::Shutdown);
 	worker_thread.join();
 }
 
@@ -480,5 +550,14 @@ void SessionMonitor::UnRegisterEvent(DWORD client_tid)
 std::unordered_map<SessionKey, std::string> SessionMonitor::GetSessions()
 {
 	auto lock = sessions_lock.lock();
+	return sessions_list;
+}
+
+std::optional<std::unordered_map<SessionKey, std::string>> SessionMonitor::GetReadySessions()
+{
+	auto lock = sessions_lock.lock();
+	if (!ready)
+		return std::nullopt;
+
 	return sessions_list;
 }
