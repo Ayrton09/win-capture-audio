@@ -30,6 +30,7 @@
 #define SETTING_ACTIVE_SESSION_REFRESH "active_session_refresh"
 
 #define SETTING_EXCLUDE                "exclude"
+#define SETTING_INDEPENDENT_CHILDREN   "independent_children"
 #define SETTING_LATENCY                "latency"
 #define SETTING_STATUS                 "status"
 
@@ -47,6 +48,8 @@
 #define TEXT_ACTIVE_SESSION_REFRESH    obs_module_text("ActiveSession.Refresh")
 
 #define TEXT_EXCLUDE                   obs_module_text("Exclude")
+#define TEXT_INDEPENDENT_CHILDREN      obs_module_text("IndependentChildren")
+#define TEXT_INDEPENDENT_CHILDREN_HINT obs_module_text("IndependentChildren.Hint")
 #define TEXT_LATENCY                   obs_module_text("Latency")
 #define TEXT_LATENCY_NORMAL            obs_module_text("Latency.Normal")
 #define TEXT_LATENCY_LOW               obs_module_text("Latency.Low")
@@ -85,6 +88,7 @@ struct AudioCaptureConfig {
 	ULONGLONG hotkey_process_created = 0;
 
 	bool exclude = false;
+	bool independent_children = false;
 };
 
 class AudioCapture {
@@ -110,9 +114,9 @@ private:
 	// helper captures everything else; otherwise `pids` are captured directly.
 	bool capture_exclude = false;
 
-	// The settings (exclude, executables) the running session mode capture
-	// was worked out from. Worker thread only.
-	using CaptureDecision = std::pair<bool, std::set<std::string>>;
+	// Settings (exclude, independent children, executables) used for the
+	// running session mode capture. Worker thread only.
+	using CaptureDecision = std::tuple<bool, bool, std::set<std::string>>;
 	std::optional<CaptureDecision> decided_for;
 
 	// Set when an update could not read the process list; the worker then
@@ -132,11 +136,12 @@ public:
 
 	// pids minus every ancestor of an `exclude` pid, minus everything that
 	// descends from an `excluded_trees` pid, reduced to the tops of the
-	// process trees that remain. Nothing when the process list cannot be
-	// read.
+	// process trees that remain, unless independent_children is enabled.
+	// Both exclusion filters still apply. Nothing when the process list
+	// cannot be read.
 	static std::optional<std::set<DWORD>>
 	DeDuplicateCaptureList(const std::set<DWORD> &pids, const std::set<DWORD> &exclude = {},
-			       const std::set<DWORD> &excluded_trees = {});
+			       const std::set<DWORD> &excluded_trees = {}, bool independent_children = false);
 
 	void Update(obs_data_t *settings);
 

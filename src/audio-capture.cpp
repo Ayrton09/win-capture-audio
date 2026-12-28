@@ -194,7 +194,8 @@ static ProcessState QueryProcess(DWORD pid, ULONGLONG &created)
 std::optional<std::set<DWORD>>
 AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 				     const std::set<DWORD> &exclude_pids,
-				     const std::set<DWORD> &excluded_trees)
+				     const std::set<DWORD> &excluded_trees,
+				     bool independent_children)
 {
 	auto process_parents = GetProcessParents();
 	if (!process_parents)
@@ -221,6 +222,12 @@ AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 		return AnyAncestor(parents, pid,
 				   [&](DWORD ancestor) { return excluded_trees.contains(ancestor); });
 	});
+
+	// Some applications are not audible through their selected ancestor's
+	// Windows loopback capture. Allow separate helpers for matching PIDs,
+	// but only after applying both exclusion/feedback filters above.
+	if (independent_children)
+		return candidates;
 
 	// A candidate whose ancestor chain reaches another candidate is covered
 	// by that ancestor's capture; only chain-tops become capture roots.
@@ -338,7 +345,8 @@ void AudioCapture::WorkerUpdate()
 	// it is until the next update can decide again - but only while it still
 	// answers the settings it was decided for: after a change it would be
 	// capturing what the user has just taken off the list.
-	const CaptureDecision wanted{config.exclude, config.executables};
+	const bool independent_children = !config.exclude && config.independent_children;
+	const CaptureDecision wanted{config.exclude, independent_children, config.executables};
 	auto cannot_decide = [&] {
 		if (config.exclude || capture_exclude || decided_for != wanted)
 			StopCapture();
@@ -435,7 +443,8 @@ void AudioCapture::WorkerUpdate()
 	keep_out.insert(self);
 
 	auto roots = AudioCapture::DeDuplicateCaptureList(
-		capture_pids, keep_out, config.exclude ? exclude_pids : std::set<DWORD>());
+		capture_pids, keep_out, config.exclude ? exclude_pids : std::set<DWORD>(),
+		independent_children);
 	if (!roots) {
 		no_process_list();
 		return;
@@ -444,6 +453,25 @@ void AudioCapture::WorkerUpdate()
 	if (roots->size() == 0) {
 		StopCapture();
 		return;
+	}
+
+	// Log explicit PID selections when this diagnostic override is active or
+	// when an include-mode selection removes matching PIDs. Avoid logging
+	// repeatedly if the settings and active capture roots have not changed.
+	if (!config.exclude && (independent_children || *roots != capture_pids) &&
+	    (decided_for != wanted || *roots != pids)) {
+		auto pid_list = [](const std::set<DWORD> &ids) {
+			std::string result;
+			for (auto pid : ids) {
+				if (!result.empty())
+					result += ", ";
+				result += std::to_string(pid);
+			}
+			return result;
+		};
+		info("include selection: independent children=%s; matched PIDs=[%s]; capture PIDs=[%s]",
+		     independent_children ? "on" : "off", pid_list(capture_pids).c_str(),
+		     pid_list(*roots).c_str());
 	}
 
 	start(*roots, false);
@@ -554,6 +582,7 @@ void AudioCapture::Update(obs_data_t *settings)
 	AudioCaptureConfig new_config = {
 		.mode = (mode)obs_data_get_int(settings, SETTING_MODE),
 		.exclude = obs_data_get_bool(settings, SETTING_EXCLUDE),
+		.independent_children = obs_data_get_bool(settings, SETTING_INDEPENDENT_CHILDREN),
 	};
 
 	if (new_config.mode == MODE_SESSION)
@@ -797,6 +826,10 @@ static bool mode_callback(obs_properties_t *ps, obs_property_t *p, obs_data_t *s
 
 	p = obs_properties_get(ps, SETTING_EXCLUDE);
 	obs_property_set_visible(p, mode == MODE_SESSION);
+
+	p = obs_properties_get(ps, SETTING_INDEPENDENT_CHILDREN);
+	obs_property_set_visible(p, mode == MODE_SESSION &&
+					    !obs_data_get_bool(settings, SETTING_EXCLUDE));
 
 	return true;
 }
@@ -1220,7 +1253,13 @@ static obs_properties_t *audio_capture_properties(void *data)
 	obs_property_set_modified_callback2(executable_list, executable_list_callback, ctx);
 
 	// Exclude setting
-	obs_properties_add_bool(ps, SETTING_EXCLUDE, TEXT_EXCLUDE);
+	auto *exclude = obs_properties_add_bool(ps, SETTING_EXCLUDE, TEXT_EXCLUDE);
+	obs_property_set_modified_callback(exclude, mode_callback);
+
+	// Advanced include-only workaround; keep default tree deduplication.
+	auto *independent = obs_properties_add_bool(ps, SETTING_INDEPENDENT_CHILDREN,
+						   TEXT_INDEPENDENT_CHILDREN);
+	obs_property_set_long_description(independent, TEXT_INDEPENDENT_CHILDREN_HINT);
 
 	// Latency setting
 	auto *latency = obs_properties_add_list(ps, SETTING_LATENCY, TEXT_LATENCY,
@@ -1276,6 +1315,7 @@ static void audio_capture_defaults(obs_data_t *settings)
 	obs_data_array_release(executable_list);
 
 	obs_data_set_default_bool(settings, SETTING_EXCLUDE, false);
+	obs_data_set_default_bool(settings, SETTING_INDEPENDENT_CHILDREN, false);
 	obs_data_set_default_int(settings, SETTING_LATENCY, 0);
 }
 

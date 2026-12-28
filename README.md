@@ -102,6 +102,8 @@ An application only appears in the dropdown while it has an audio stream open, b
 
 OBS itself is never captured, and neither is a program OBS was started from (a launcher, for instance): capturing an application takes everything it started along with it, and that would include OBS.
 
+**Capture child processes independently (advanced):** Off by default. Windows normally captures the audio from a process and its descendants together, so the plugin skips a separate capture for matching descendants of another selected application. If a selected child application is audible on its own but goes silent when its parent is also selected, enable *Capture child processes independently* on that source. This creates a separate capture for each matching PID after the existing OBS feedback protection. It may double audio if Windows already captures the child through its parent; turn it off if that happens. This option does not change exclude mode or hotkey mode.
+
 ### Capture everything except some applications
 
 Same mode, with *"Capture all audio EXCEPT sessions from the selected executables"* ticked. The list now holds what to leave out.
