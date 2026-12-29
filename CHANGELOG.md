@@ -21,6 +21,10 @@
 - If Windows reported a packet and then had none to give, the capture used
   memory that was never filled in, which could pass noise on to the mixer or
   crash OBS.
+- **Uninstalling with OBS open left the plugin half installed.** Everything was
+  removed except the DLL OBS had loaded, so OBS went on loading it, without its
+  texts and with no entry left in Windows to uninstall it. The uninstaller now
+  asks to close OBS first, and removes nothing until it is closed.
 
 ### Docs
 

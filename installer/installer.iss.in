@@ -49,6 +49,8 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 [CustomMessages]
 english.OldUninstallFailed=The previous version could not be removed (error %1). Setup will install over it; if the plugin misbehaves afterwards, uninstall it from Windows Settings and run this installer again.
 spanish.OldUninstallFailed=No se pudo quitar la versión anterior (error %1). El instalador la reemplazará de todos modos; si el plugin falla después, desinstálelo desde Configuración de Windows y vuelva a ejecutar este instalador.
+english.PluginInUse=OBS Studio is still using the plugin, so it cannot be removed.%n%nClose OBS Studio (if you do not see its window, look for its icon next to the clock) and choose Retry.
+spanish.PluginInUse=OBS Studio todavía está usando el plugin, así que no se puede quitar.%n%nCierre OBS Studio (si no ve la ventana, busque su icono junto al reloj) y elija Reintentar.
 
 [Files]
 Source: "@RELEASE_DIR@/*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -116,9 +118,10 @@ begin
 end;
 
 // Only Program Files is writable by administrators alone. 2.2.x installed there
-// and needs its uninstaller run to remove the old layout; later versions are
-// simply upgraded in place, so their uninstaller is never executed from the
-// user-writable plugin directory.
+// and needs its uninstaller run to remove the old layout, and 2.3.4 and later
+// keep theirs there (see UninstallFilesDir). 2.3.0 - 2.3.3 kept it in the
+// user-writable plugin directory: it is never executed from there, those
+// versions are simply installed over.
 function IsTrustedUninstaller(Path: String): Boolean;
 var
   sPath: String;
@@ -175,4 +178,33 @@ begin
       UnInstallOldVersion();
     end;
   end;
+end;
+
+// A DLL that a running program has loaded cannot be opened for writing.
+function IsInUse(Path: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  try
+    Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareDenyNone);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+// With OBS open, the uninstaller would remove everything but the DLL in use:
+// OBS would go on loading it, with nothing left in Windows to uninstall it.
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while Result and (IsInUse(ExpandConstant('{app}\{#MyAppName}.dll')) or
+                    IsInUse(ExpandConstant('{app}\bin\64bit\{#MyAppName}.dll'))) do
+    // Never wait for an answer in an unattended uninstall: leave everything
+    // as it was and report failure through the exit code.
+    Result := (not UninstallSilent()) and
+              (MsgBox(CustomMessage('PluginInUse'), mbError, MB_RETRYCANCEL) = IDRETRY);
 end;
