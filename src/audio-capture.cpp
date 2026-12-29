@@ -202,9 +202,11 @@ AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 
 	const auto &parents = *process_parents;
 
-	// WASAPI process loopback captures the whole process tree, so any
-	// candidate that is an ancestor of an excluded pid - at any depth, not
-	// just the direct parent - would pull the excluded audio back in.
+	// Capturing a process brings in the processes it started, so a candidate
+	// that is an ancestor of an excluded pid would pull the excluded audio
+	// back in. Windows only goes one level down (see below), but ancestors
+	// are dropped at any depth: losing a launcher's own sounds is better than
+	// relying on that where what is kept out must not get in.
 	std::set<DWORD> candidates = pids;
 	for (auto excluded : exclude_pids) {
 		AnyAncestor(parents, excluded, [&](DWORD ancestor) {
@@ -214,23 +216,34 @@ AudioCapture::DeDuplicateCaptureList(const std::set<DWORD> &pids,
 	}
 
 	// The other direction: a candidate started by an excluded application
-	// belongs to that application's tree, whatever its executable is called.
-	// Windows leaves the whole tree out when it excludes one natively, and
-	// the per-application fallback has to agree with it.
+	// belongs to that application, whatever its executable is called. Windows
+	// leaves those out when it excludes an application natively, and the
+	// per-application fallback has to agree with it.
 	std::erase_if(candidates, [&](DWORD pid) {
 		return AnyAncestor(parents, pid,
 				   [&](DWORD ancestor) { return excluded_trees.contains(ancestor); });
 	});
 
-	// A candidate whose ancestor chain reaches another candidate is covered
-	// by that ancestor's capture; only chain-tops become capture roots.
+	// Windows calls it a process tree, but a loopback capture covers the
+	// target and the processes it started directly, not the ones those start
+	// in turn. So a candidate is covered only if its direct parent is a
+	// capture root: in an unbroken line of candidates the first is a root and
+	// covers the second, the third needs a root of its own, and so on. Taking
+	// any ancestor as cover leaves the third one silent (or, for the excluded
+	// applications, lets it into the capture); making every candidate a root
+	// captures the second one twice.
 	std::set<DWORD> roots;
 	for (auto pid : candidates) {
-		bool covered = AnyAncestor(parents, pid, [&](DWORD ancestor) {
-			return candidates.contains(ancestor);
+		int candidates_above = 0;
+		AnyAncestor(parents, pid, [&](DWORD ancestor) {
+			if (!candidates.contains(ancestor))
+				return true;
+
+			++candidates_above;
+			return false;
 		});
 
-		if (!covered)
+		if (candidates_above % 2 == 0)
 			roots.insert(pid);
 	}
 
@@ -400,9 +413,10 @@ void AudioCapture::WorkerUpdate()
 			// system sounds and anything that never shows up as a tracked
 			// audio session.
 			//
-			// The API takes a single target, so this only applies when the
-			// excluded executables resolve to one process tree; otherwise
-			// fall back to enumerating everything that should be captured.
+			// The API takes a single target, so this only applies when
+			// leaving out one process (and what it started directly)
+			// covers every excluded executable; otherwise fall back to
+			// enumerating everything that should be captured.
 			auto excluded_roots = AudioCapture::DeDuplicateCaptureList(exclude_pids);
 			if (!excluded_roots) {
 				no_process_list();
@@ -427,8 +441,8 @@ void AudioCapture::WorkerUpdate()
 		}
 	}
 
-	// A capture covers the target's whole process tree, so a target OBS
-	// descends from (a launcher, a terminal) would bring OBS's monitoring
+	// A capture takes in what the target started, so a target OBS was
+	// started from (a launcher, a terminal) would bring OBS's monitoring
 	// output in with it. Listing our own process as excluded drops every
 	// such ancestor, the same way the hotkey refuses them.
 	auto keep_out = config.exclude ? exclude_pids : std::set<DWORD>();
@@ -472,7 +486,7 @@ bool AudioCapture::Tick(const MSG &msg)
 				   CaptureEvents::SessionExpired, PM_REMOVE))
 			;
 
-		WorkerUpdate();
+		ApplyUpdate();
 		break;
 	}
 
@@ -536,7 +550,7 @@ void AudioCapture::Run()
 		// update must not kill the worker for the rest of the session.
 		try {
 			if (timed_retry)
-				WorkerUpdate();
+				ApplyUpdate();
 			else
 				shutdown = Tick(msg);
 		} catch (const wil::ResultException &e) {
@@ -573,6 +587,7 @@ void AudioCapture::Update(obs_data_t *settings)
 		new_config.hotkey_process_created = config.hotkey_process_created;
 	}
 	config = std::move(new_config);
+	++updates_requested;
 	lock.reset();
 
 	PostThreadMessageA(worker_tid, CaptureEvents::Update, NULL, NULL);
@@ -1023,11 +1038,50 @@ void AudioCapture::FillActiveSessionList(obs_property_t *session_list, obs_prope
 	obs_data_release(settings);
 }
 
+// WorkerUpdate, and then word to anyone waiting for the settings it applied.
+void AudioCapture::ApplyUpdate()
+{
+	// Read before WorkerUpdate takes its copy of the settings: that copy is
+	// at least as recent as this count.
+	auto lock = config_section.lock();
+	const auto applying = updates_requested;
+	lock.reset();
+
+	WorkerUpdate();
+
+	lock = config_section.lock();
+	updates_applied = applying;
+	lock.reset();
+
+	update_applied.notify_all();
+}
+
+// The worker applies settings on its own time. Reading the capture state right
+// after changing them shows the previous one, and nothing refreshes the status
+// line later. Bounded, because this runs on the UI thread: if the worker is
+// busy for longer, the line shows what it has so far.
+void AudioCapture::WaitForUpdate()
+{
+	constexpr ULONGLONG max_wait = 250;
+	const ULONGLONG deadline = GetTickCount64() + max_wait;
+
+	auto lock = config_section.lock();
+	while (updates_applied < updates_requested) {
+		const ULONGLONG now = GetTickCount64();
+		if (now >= deadline)
+			break;
+
+		update_applied.wait_for(lock, static_cast<DWORD>(deadline - now));
+	}
+}
+
 void AudioCapture::UpdateStatus(obs_properties_t *ps)
 {
 	auto *status = obs_properties_get(ps, SETTING_STATUS);
 	if (!status)
 		return;
+
+	WaitForUpdate();
 
 	auto *monitor = SessionMonitor::Instance();
 	auto sessions = monitor ? monitor->GetSessions()

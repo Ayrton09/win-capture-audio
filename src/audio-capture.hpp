@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <tuple>
@@ -96,6 +97,12 @@ private:
 	wil::critical_section config_section;
 	AudioCaptureConfig config;
 
+	// How many times the settings were changed, and how many of those changes
+	// the worker has dealt with. Guarded by config_section.
+	std::uint64_t updates_requested = 0;
+	std::uint64_t updates_applied = 0;
+	wil::condition_variable update_applied;
+
 	obs_hotkey_pair_id hotkey_pair;
 	obs_source_t *source;
 
@@ -123,6 +130,8 @@ private:
 	void StopCapture();
 
 	void WorkerUpdate();
+	void ApplyUpdate();
+	void WaitForUpdate();
 
 	bool Tick(const MSG &msg);
 	void Run();
@@ -131,9 +140,9 @@ public:
 	obs_source_t *GetSource() { return source; }
 
 	// pids minus every ancestor of an `exclude` pid, minus everything that
-	// descends from an `excluded_trees` pid, reduced to the tops of the
-	// process trees that remain. Nothing when the process list cannot be
-	// read.
+	// descends from an `excluded_trees` pid, reduced to the processes that
+	// have to be captured for every remaining one to be heard exactly once.
+	// Nothing when the process list cannot be read.
 	static std::optional<std::set<DWORD>>
 	DeDuplicateCaptureList(const std::set<DWORD> &pids, const std::set<DWORD> &exclude = {},
 			       const std::set<DWORD> &excluded_trees = {});

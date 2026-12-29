@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Exclude mode captured an excluded application if another excluded one had
+  started it through a third program.** Windows leaves out an application and
+  the programs it starts directly, not the ones those start in turn, but the
+  plugin took that for the whole process tree. The source now captures the
+  other applications one by one in that case, as it already did for unrelated
+  excluded applications.
+- **A listed application was silent if another listed one had started it
+  through a third program**, for the same reason: it was taken as covered by
+  the first one's capture. An add-on started by a flight simulator through its
+  own boot program, for example. It now gets a capture of its own, and nothing
+  is captured twice.
+- The status line showed the previous state after adding or removing an
+  application, until the list was refreshed or the dialog reopened. It now
+  waits for the change to be applied, for a quarter of a second at most.
+- If Windows reported a packet and then had none to give, the capture used
+  memory that was never filled in, which could pass noise on to the mixer or
+  crash OBS.
+
+### Docs
+
+- The README says what Windows captures along with an application: the programs
+  it starts directly.
+
 ## 2.4.0 — 2026-12-12
 
 ### Fixed

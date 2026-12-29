@@ -100,7 +100,9 @@ Leave the mode on *"Capture audio sessions from a selection of executables"* and
 
 An application only appears in the dropdown while it has an audio stream open, but an entry typed by hand works whether or not the application is running.
 
-OBS itself is never captured, and neither is a program OBS was started from (a launcher, for instance): capturing an application takes everything it started along with it, and that would include OBS.
+OBS itself is never captured, and neither is a program OBS was started from (a launcher, for instance): capturing an application takes the programs it started along with it, and that would include OBS.
+
+Windows only goes one level down, though: capturing an application brings in the programs it starts directly, not the ones those start in turn. If something is missing, add it to the list under its own name (see [Apps that play audio from more than one process](#apps-that-play-audio-from-more-than-one-process)); nothing is captured twice.
 
 ### Capture everything except some applications
 
@@ -108,10 +110,11 @@ Same mode, with *"Capture all audio EXCEPT sessions from the selected executable
 
 > **Disable Desktop Audio.** Exclude mode *replaces* OBS's "Desktop Audio" source rather than filtering it: no plugin can remove an application from Desktop Audio, since that source captures the mixed output of the sound device. Turn Desktop Audio off in Settings → Audio, or you will hear everything twice.
 
-Things to know about exclude mode, all down to Windows only being able to leave out one process tree per capture:
+Things to know about exclude mode, all down to Windows only being able to leave out one application, with the programs it starts directly, per capture:
 
-- **OBS's own audio.** While the excluded applications that are running form a single process tree, the capture leaves out *that* tree, so whatever OBS itself plays is captured too, including audio monitoring. **Don't set an exclude-mode source to "Monitor and Output" or "Monitor Only"**: it would capture its own monitored output and feed back. While no excluded application is running, OBS's own process is the one left out instead.
-- **Several excluded applications at once.** If two or more unrelated excluded applications are running, Windows cannot leave out both, so the source falls back to capturing every other application's audio session one by one. In that state OBS's own audio is not captured, and neither are system sounds or programs without an audio session of their own. Programs started by an excluded application are left out in both cases, whatever their executable is called.
+- **OBS's own audio.** While leaving out one application covers everything on the list that is running, the capture leaves out *that* application, so whatever OBS itself plays is captured too, including audio monitoring. **Don't set an exclude-mode source to "Monitor and Output" or "Monitor Only"**: it would capture its own monitored output and feed back. While no excluded application is running, OBS's own process is the one left out instead.
+- **Several excluded applications at once.** If two or more excluded applications are running and one did not start the other directly, Windows cannot leave out both, so the source falls back to capturing every other application's audio session one by one. In that state OBS's own audio is not captured, and neither are system sounds or programs without an audio session of their own.
+- **Programs started by an excluded application** are left out too, whatever their executable is called, if the application starts them directly. One that is started through another program (a launcher that runs an updater that runs the game, for instance) can still be captured: add it to the list under its own name.
 - **Browser sources.** A Browser Source with *"Control audio via OBS"* unticked plays from OBS's process, so with the points above whether it is captured depends on which excluded applications are running. Tick *"Control audio via OBS"* and it goes through OBS's mixer like any other source, always.
 
 ### Hotkey mode
@@ -153,7 +156,8 @@ Some applications route part of their audio through a separate process with a di
 | --- | --- | --- |
 | Valorant / League of Legends | voice chat plays from Riot's client, not the game | `Riot*.exe` (or use hotkey mode on the game) |
 | Microsoft Teams (new) | runs as its own process, not `Teams.exe` | `ms-teams.exe` |
-| Games behind launchers | launcher sounds vs. game audio are separate trees | one entry per executable |
+| Games behind launchers | launcher sounds and game audio come from separate programs | one entry per executable |
+| Flight simulators with add-ons | an add-on started through its own boot program is not part of the simulator's capture | the add-on's executable, next to the simulator's |
 
 The universal trick: while the missing audio is actually playing, open the source's properties and look at the *Session* dropdown. Whatever process is producing that audio appears there under its real name; add it.
 
