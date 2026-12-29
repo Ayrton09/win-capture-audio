@@ -31,6 +31,7 @@
 
 #define SETTING_EXCLUDE                "exclude"
 #define SETTING_INDEPENDENT_CHILDREN   "independent_children"
+#define SETTING_INDEPENDENT_LIST       "independent_executable_list"
 #define SETTING_LATENCY                "latency"
 #define SETTING_STATUS                 "status"
 
@@ -50,6 +51,8 @@
 #define TEXT_EXCLUDE                   obs_module_text("Exclude")
 #define TEXT_INDEPENDENT_CHILDREN      obs_module_text("IndependentChildren")
 #define TEXT_INDEPENDENT_CHILDREN_HINT obs_module_text("IndependentChildren.Hint")
+#define TEXT_INDEPENDENT_LIST          obs_module_text("IndependentList")
+#define TEXT_INDEPENDENT_LIST_HINT     obs_module_text("IndependentList.Hint")
 #define TEXT_LATENCY                   obs_module_text("Latency")
 #define TEXT_LATENCY_NORMAL            obs_module_text("Latency.Normal")
 #define TEXT_LATENCY_LOW               obs_module_text("Latency.Low")
@@ -89,6 +92,7 @@ struct AudioCaptureConfig {
 
 	bool exclude = false;
 	bool independent_children = false;
+	std::set<std::string> independent_executables;
 };
 
 class AudioCapture {
@@ -116,7 +120,7 @@ private:
 
 	// Settings (exclude, independent children, executables) used for the
 	// running session mode capture. Worker thread only.
-	using CaptureDecision = std::tuple<bool, bool, std::set<std::string>>;
+	using CaptureDecision = std::tuple<bool, bool, std::set<std::string>, std::set<std::string>>;
 	std::optional<CaptureDecision> decided_for;
 
 	// Set when an update could not read the process list; the worker then
@@ -136,12 +140,14 @@ public:
 
 	// pids minus every ancestor of an `exclude` pid, minus everything that
 	// descends from an `excluded_trees` pid, reduced to the tops of the
-	// process trees that remain, unless independent_children is enabled.
+	// process trees that remain, except selected force-independent PIDs
+	// (or all remaining PIDs when the legacy independent_children flag is set).
 	// Both exclusion filters still apply. Nothing when the process list
 	// cannot be read.
 	static std::optional<std::set<DWORD>>
 	DeDuplicateCaptureList(const std::set<DWORD> &pids, const std::set<DWORD> &exclude = {},
-			       const std::set<DWORD> &excluded_trees = {}, bool independent_children = false);
+			       const std::set<DWORD> &excluded_trees = {}, bool independent_children = false,
+			       const std::set<DWORD> &independent_pids = {});
 
 	void Update(obs_data_t *settings);
 
@@ -155,7 +161,7 @@ public:
 	std::pair<std::set<DWORD>, bool> GetCaptureState();
 	void AppendCaptureErrors(std::string &text, const std::set<DWORD> &captured, bool exclude,
 				 const std::unordered_map<SessionKey, std::string> &sessions);
-	std::set<std::string> GetExecutables(obs_data_t *settings);
+	std::set<std::string> GetExecutables(obs_data_t *settings, const char *key = SETTING_EXECUTABLE_LIST);
 	std::vector<std::string> GetAddableExecutables(obs_data_t *settings);
 
 	bool IsUwpWindow(HWND window);
