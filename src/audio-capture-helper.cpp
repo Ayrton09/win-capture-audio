@@ -157,21 +157,32 @@ void AudioCaptureHelper::ForwardPacket()
 	THROW_IF_FAILED(capture_client->GetNextPacketSize(&num_frames));
 
 	while (num_frames > 0) {
-		BYTE *new_data;
-		DWORD flags;
-		UINT64 qpc_position;
+		BYTE *new_data = nullptr;
+		DWORD flags = 0;
+		UINT64 qpc_position = 0;
 
-		THROW_IF_FAILED(capture_client->GetBuffer(&new_data, &num_frames, &flags, NULL,
-							  &qpc_position));
+		// AUDCLNT_S_BUFFER_EMPTY is a success HRESULT; the process-loopback
+		// mixer can drain between GetNextPacketSize and GetBuffer and leave
+		// new_data, num_frames and flags untouched. Do not forward or call
+		// ReleaseBuffer when no buffer was acquired.
+		const HRESULT hr = capture_client->GetBuffer(&new_data, &num_frames, &flags, NULL,
+							     &qpc_position);
+		THROW_IF_FAILED(hr);
+		if (hr == AUDCLNT_S_BUFFER_EMPTY)
+			break;
 
-		if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-			// Forward explicit silence instead of a gap: the mixer keeps a
-			// continuous timeline and OBS never sees the stream stall.
-			silence_buffer.assign((std::size_t)num_frames * format.nChannels, 0.0f);
-			ForwardToMixers(qpc_position, reinterpret_cast<BYTE *>(silence_buffer.data()),
-					num_frames);
-		} else {
-			ForwardToMixers(qpc_position, new_data, num_frames);
+		if (num_frames > 0) {
+			if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+				// Forward explicit silence instead of a gap: the mixer keeps a
+				// continuous timeline and OBS never sees the stream stall.
+				silence_buffer.assign((std::size_t)num_frames * format.nChannels,
+						      0.0f);
+				ForwardToMixers(qpc_position,
+						reinterpret_cast<BYTE *>(silence_buffer.data()),
+						num_frames);
+			} else if (new_data) {
+				ForwardToMixers(qpc_position, new_data, num_frames);
+			}
 		}
 
 		if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !warned_discontinuity) {
